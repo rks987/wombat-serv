@@ -1,0 +1,288 @@
+# wlib/serv/live.wh -- Transport-Independent Pure LiveView Runtime for Wombat4
+#
+# Architecture (Wombat4 + BEAM/OTP + PostgreSQL):
+#   - Every LiveView is a pure state machine:
+#       mount       : Map(String, String) -> State
+#       handleEvent : (State * LiveEvent) -> (State * List(LiveEffect))
+#       render      : State -> VNode
+#   - Event handlers compose idiomatically via Wombat4's commutative combine (`+`)
+#     for disjoint events and ordered fallback (`~`) for catch-all handlers.
+#   - Side effects (Postgres SQL, BEAM PubSub broadcasts, timers, redirects) are
+#     returned as declarative `LiveEffect` values so the LiveView core stays 100%
+#     pure, deterministic, replayable, and directly verifiable via `TlaSpec` +
+#     `wombat_c check-tla`.
+#   - Wire protocol (`liveStepJson`) consumes JSON event frames and emits minimal
+#     JSON patch frames for `client/wombat_live.js` over any transport (BEAM/Bandit
+#     WebSocket supervisor, OTP Port/C-Node, or local dev server).
+
+%^package wombat.serv.live
+
+%^import wombat.std.string
+%^import wombat.std.list
+%^import wombat.std.map
+%^import wombat.std.json
+%^import wombat.serv.vdom
+%^import wombat.serv.diff
+
+# --- Events & Declarative Effects ---
+
+`LiveEvent = < :
+  `name : String;
+  `params : Map(String, String);
+>;
+
+`liveEvent = { String`name * Map(String, String)`params =>> LiveEvent :
+  @<LiveEvent : name = name; params = params;>
+};
+
+`liveClick = { String`name =>> LiveEvent :
+  @<LiveEvent : name = name; params = emptyMap;>
+};
+
+`liveParam = { LiveEvent`ev * String`key * String`def =>> String :
+  ev.params.getOr(key, def)
+};
+
+`LiveBroadcast = < :
+  `topic : String;
+  `event : String;
+  `payload : String;
+>;
+
+`LiveTimer = < :
+  `delayMs : Nat;
+  `event : String;
+>;
+
+`LiveSqlCmd = < :
+  `name : String;
+  `args : List(String);
+>;
+
+`LiveCustomFx = < :
+  `kind : String;
+  `payload : String;
+>;
+
+`LiveEffect = DisjointUnion(
+  .fxNone -> Unit,
+  .fxBroadcast -> LiveBroadcast,
+  .fxPushRedirect -> String,
+  .fxSchedule -> LiveTimer,
+  .fxSqlCmd -> LiveSqlCmd,
+  .fxCustom -> LiveCustomFx
+);
+
+`fxBroadcast = { String`topic * String`event * String`payload =>> LiveEffect :
+  LiveEffect.fxBroadcast(@<LiveBroadcast : topic = topic; event = event; payload = payload;>)
+};
+
+`fxRedirect = { String`url =>> LiveEffect :
+  LiveEffect.fxPushRedirect(url)
+};
+
+`fxSchedule = { Nat`delayMs * String`event =>> LiveEffect :
+  LiveEffect.fxSchedule(@<LiveTimer : delayMs = delayMs; event = event;>)
+};
+
+`fxSql = { String`name * List(String)`args =>> LiveEffect :
+  LiveEffect.fxSqlCmd(@<LiveSqlCmd : name = name; args = args;>)
+};
+
+`fxCustom = { String`kind * String`payload =>> LiveEffect :
+  LiveEffect.fxCustom(@<LiveCustomFx : kind = kind; payload = payload;>)
+};
+
+# --- Composable Event Handler Helpers (`+` / `~`) ---
+
+`onEvent = { String`evName * Any`handler =>> Any :
+  { Any`pair => (Any * List(LiveEffect)) :
+    (`st, `ev) = pair;
+    ev.name = evName;
+    handler(st, ev)
+  }
+};
+
+`liveNoOp = { Any`pair =>> (Any * List(LiveEffect)) :
+  (`st, _) = pair;
+  (st, [])
+};
+
+# --- LiveView Application & Session Structures ---
+
+`LiveApp = < :
+  `title : String;
+  `mount : Any;
+  `handleEvent : Any;
+  `render : Any;
+>;
+
+`LiveSession = < :
+  `app : LiveApp;
+  `state : Any;
+  `tree : VNode;
+  `seq : Nat;
+>;
+
+`LiveStepResult = < :
+  `session : LiveSession;
+  `patches : List(VPatch);
+  `effects : List(LiveEffect);
+>;
+
+# --- Core Lifecycle (`liveMount`, `liveStep`, `liveRenderPage`, `liveRunScript`) ---
+
+`liveMount = { LiveApp`app * Map(String, String)`sessionParams ~>> LiveSession :
+  `mountFn = app.mount;
+  `renderFn = app.render;
+  `st = mountFn(sessionParams);
+  `tr = renderFn(st);
+  @<LiveSession : app = app; state = st; tree = tr; seq = 0;>
+};
+
+`liveStep = { LiveSession`sess * LiveEvent`ev ~>> LiveStepResult :
+  `handleFn = sess.app.handleEvent;
+  `renderFn = sess.app.render;
+  (`nextState, `fxs) = handleFn(sess.state, ev);
+  `nextTree = renderFn(nextState);
+  `patches = vdomDiff(sess.tree, nextTree);
+  `nextSess = @<LiveSession :
+    app = sess.app;
+    state = nextState;
+    tree = nextTree;
+    seq = sess.seq + 1;
+  >;
+  @<LiveStepResult : session = nextSess; patches = patches; effects = fxs;>
+};
+
+`LIVE_BASE_CSS =
+  "body{font-family:system-ui,-apple-system,sans-serif;max-width:640px;margin:2.5rem auto;padding:0 1.25rem;color:#1e293b;background:#f8fafc}" +
+  "main,section{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:1.5rem 2rem;box-shadow:0 2px 10px rgba(15,23,42,.06)}" +
+  "h1{margin-top:0;font-size:1.5rem}button{cursor:pointer;padding:.5rem 1rem;margin:.25rem .4rem .25rem 0;border:1px solid #cbd5e1;border-radius:8px;background:#fff;font-size:1rem}" +
+  "button:hover{background:#f1f5f9}.badge{display:inline-block;padding:.35rem .75rem;border-radius:999px;font-weight:600}.open{background:#dcfce7;color:#166534}" +
+  ".locked{background:#fee2e2;color:#991b1b}.spinner{color:#0369a1;font-weight:600}.ok{color:#15803d;font-weight:600}.err{color:#b91c1c;font-weight:600}";
+
+`liveRenderPage = { LiveSession`sess ~>> String :
+  `bodyHtml = vdomRenderHtml(sess.tree);
+  "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>" +
+  htmlEscape(sess.app.title) +
+  "</title>\n<style>" + LIVE_BASE_CSS + "</style>\n</head>\n<body>\n<div id=\"wombat-live-root\">" +
+  bodyHtml +
+  "</div>\n<script src=\"/wombat_live.js\"></script>\n</body>\n</html>\n"
+};
+
+# Deterministic pure replay of a sequence of client events (for tests & trace checks)
+`liveRunScript = { LiveApp`app * Map(String, String)`sessionParams * List(LiveEvent)`events ~>> (LiveSession * List(LiveStepResult)) :
+  `cur = local(LiveSession, liveMount(app, sessionParams));
+  `steps = local List(LiveStepResult) [];
+  for `ev in events do
+    `res = liveStep(cur.get, ev);
+    cur := res.session;
+    steps := listAppend(steps.get, res)
+  od;
+  (cur.get, steps.get)
+};
+
+# --- JSON Wire Codec (Client Event Frame <-> Server Patch Frame) ---
+
+`liveDecodeEventJson = { String`raw ~>> (Bool * LiveEvent) :
+  (`ok, `jv) = jsonParse(raw);
+  ({ : ok = Bool.false; (Bool.false, liveClick("")) } ~
+   { :
+     `evName = jAsStr(jGet(jv, "name"), "");
+     ({ : evName.length = 0; (Bool.false, liveClick("")) } ~
+      { :
+        `pm = local Map(String, String) emptyMap;
+        `pObj = jGet(jv, "params");
+        pObj | (
+          { : $ = JsonVal.jObj `m;
+            for `k in m.keys do
+              `vStr = m.get(k) | (
+                { : $ = JsonVal.jStr `s; s } ~
+                { : $ = JsonVal.jInt `n; toString(n) } ~
+                { : $ = JsonVal.jBool `b; ({ : b = Bool.true; "true" } ~ { : "false" })(unit) } ~
+                { : "" }
+              );
+              pm := pm.get.put(k, vStr)
+            od;
+            unit
+          } ~
+          { : unit }
+        );
+        (Bool.true, liveEvent(evName, pm.get))
+      })(unit)
+   })(unit)
+};
+
+`liveEffectToJson = { LiveEffect`fx ~>> JsonVal :
+  fx | (
+    { : $ = LiveEffect.fxNone _;
+      jObjPairs([("kind", JsonVal.jStr("none"))])
+    } ~
+    { : $ = LiveEffect.fxBroadcast `b;
+      jObjPairs([
+        ("kind", JsonVal.jStr("broadcast")),
+        ("topic", JsonVal.jStr(b.topic)),
+        ("event", JsonVal.jStr(b.event)),
+        ("payload", JsonVal.jStr(b.payload))
+      ])
+    } ~
+    { : $ = LiveEffect.fxPushRedirect `url;
+      jObjPairs([
+        ("kind", JsonVal.jStr("redirect")),
+        ("url", JsonVal.jStr(url))
+      ])
+    } ~
+    { : $ = LiveEffect.fxSchedule `tm;
+      jObjPairs([
+        ("kind", JsonVal.jStr("schedule")),
+        ("delayMs", JsonVal.jInt(tm.delayMs)),
+        ("event", JsonVal.jStr(tm.event))
+      ])
+    } ~
+    { : $ = LiveEffect.fxSqlCmd `sq;
+      `aJs = local List(Any) [];
+      for `a in sq.args do aJs := listAppend(aJs.get, JsonVal.jStr(a)) od;
+      jObjPairs([
+        ("kind", JsonVal.jStr("sql")),
+        ("name", JsonVal.jStr(sq.name)),
+        ("args", JsonVal.jArr(aJs.get))
+      ])
+    } ~
+    { : $ = LiveEffect.fxCustom `cu;
+      jObjPairs([
+        ("kind", JsonVal.jStr(cu.kind)),
+        ("payload", JsonVal.jStr(cu.payload))
+      ])
+    } ~
+    { : jNullVal }
+  )
+};
+
+`liveEncodePatchFrame = { LiveStepResult`res ~>> String :
+  `fxJs = local List(Any) [];
+  for `fx in res.effects do
+    fxJs := listAppend(fxJs.get, liveEffectToJson(fx))
+  od;
+  `frame = jObjPairs([
+    ("type", JsonVal.jStr("patch")),
+    ("seq", JsonVal.jInt(res.session.seq)),
+    ("ops", vpatchesToJson(res.patches)),
+    ("effects", JsonVal.jArr(fxJs.get))
+  ]);
+  jsonEncode(frame)
+};
+
+`liveStepJson = { LiveSession`sess * String`rawJson ~>> (Bool * LiveStepResult * String) :
+  (`ok, `ev) = liveDecodeEventJson(rawJson);
+  ({ : ok = Bool.false;
+     `emptyRes = @<LiveStepResult : session = sess; patches = []; effects = [];>;
+     (Bool.false, emptyRes, "{\"type\":\"error\",\"msg\":\"invalid event frame\"}")
+   } ~
+   { :
+     `res = liveStep(sess, ev);
+     (Bool.true, res, liveEncodePatchFrame(res))
+   })(unit)
+};
+
+%^export all

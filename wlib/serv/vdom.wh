@@ -1,0 +1,248 @@
+# wlib/serv/vdom.wh -- Typed, XSS-Safe Virtual DOM & SSR HTML Renderer for Wombat4
+#
+# Pure timeless VDom living in Wombat4's small Topos:
+#   - `VNode.vText(s)` is ALWAYS HTML-escaped (`&`, `<`, `>`, `"`, `'`) — XSS-safe by construction.
+#   - `VNode.vRawHtml(s)` is an explicit opt-in boundary for trusted markup.
+#   - All recursive helpers use private `local` accumulators and promote automatically
+#     from `~>>` to pure `=>>` via Local Effect Encapsulation.
+
+%^package wombat.serv.vdom
+
+%^import wombat.std.string
+%^import wombat.std.list
+%^import wombat.std.map
+%^import wombat.std.json
+
+# --- Core VDom Data Types ---
+
+`VAttr = < :
+  `name : String;
+  `val : String;
+>;
+
+`VElemData = < :
+  `tag : String;
+  `key : String;
+  `attrs : List(VAttr);
+  `children : List(Any);
+>;
+
+`VNode = DisjointUnion(
+  .vText -> String,
+  .vElem -> VElemData,
+  .vRawHtml -> String
+);
+
+# --- Constructors & Attribute Helpers ---
+
+`vAttr = { String`name * String`val =>> VAttr :
+  @<VAttr : name = name; val = val;>
+};
+
+`vText = { String`s =>> VNode : VNode.vText(s) };
+`vRawHtml = { String`s =>> VNode : VNode.vRawHtml(s) };
+
+`vElem = { String`tag * List(VAttr)`attrs * List(Any)`children =>> VNode :
+  VNode.vElem(@<VElemData : tag = tag; key = ""; attrs = attrs; children = children;>)
+};
+
+`vKeyed = { String`tag * String`key * List(VAttr)`attrs * List(Any)`children =>> VNode :
+  VNode.vElem(@<VElemData : tag = tag; key = key; attrs = attrs; children = children;>)
+};
+
+# LiveView event-binding attributes (consumed by `client/wombat_live.js`)
+`wClick = { String`ev =>> VAttr : vAttr("data-w-click", ev) };
+`wSubmit = { String`ev =>> VAttr : vAttr("data-w-submit", ev) };
+`wChange = { String`ev =>> VAttr : vAttr("data-w-change", ev) };
+`wKey = { String`ev =>> VAttr : vAttr("data-w-key", ev) };
+`wVal = { String`k * String`v =>> VAttr : vAttr("data-w-val-" + k, v) };
+
+# Ergonomic HTML element builders
+`hDiv = { List(VAttr)`a * List(Any)`c =>> VNode : vElem("div", a, c) };
+`hSpan = { List(VAttr)`a * List(Any)`c =>> VNode : vElem("span", a, c) };
+`hP = { List(VAttr)`a * List(Any)`c =>> VNode : vElem("p", a, c) };
+`hH1 = { List(VAttr)`a * List(Any)`c =>> VNode : vElem("h1", a, c) };
+`hH2 = { List(VAttr)`a * List(Any)`c =>> VNode : vElem("h2", a, c) };
+`hButton = { List(VAttr)`a * List(Any)`c =>> VNode : vElem("button", a, c) };
+`hForm = { List(VAttr)`a * List(Any)`c =>> VNode : vElem("form", a, c) };
+`hInput = { List(VAttr)`a =>> VNode : vElem("input", a, []) };
+`hUl = { List(VAttr)`a * List(Any)`c =>> VNode : vElem("ul", a, c) };
+`hLi = { List(VAttr)`a * List(Any)`c =>> VNode : vElem("li", a, c) };
+`hSection = { List(VAttr)`a * List(Any)`c =>> VNode : vElem("section", a, c) };
+`hMain = { List(VAttr)`a * List(Any)`c =>> VNode : vElem("main", a, c) };
+`hStrong = { List(VAttr)`a * List(Any)`c =>> VNode : vElem("strong", a, c) };
+`hSmall = { List(VAttr)`a * List(Any)`c =>> VNode : vElem("small", a, c) };
+`hCode = { List(VAttr)`a * List(Any)`c =>> VNode : vElem("code", a, c) };
+
+# --- HTML Escaping & SSR Renderer (promotes to pure `=>>`) ---
+
+`VOID_HTML_TAGS = finSetFromList([
+  "area", "base", "br", "col", "embed", "hr", "img",
+  "input", "link", "meta", "param", "source", "track", "wbr"
+]);
+
+`htmlEscape = { String`s ~>> String :
+  `n = s.length;
+  `parts = local List(String) [];
+  `segStart = local Nat 0;
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= n; unit } ~
+     { :
+       `p = i.get;
+       `c = charCode(s.charAt(p));
+       `esc = ({ : c = 38; "&amp;" } ~
+               { : c = 60; "&lt;" } ~
+               { : c = 62; "&gt;" } ~
+               { : c = 34; "&quot;" } ~
+               { : c = 39; "&#39;" } ~
+               { : "" })(unit);
+       ({ : esc.length > 0;
+          ({ : p > segStart.get; parts := listAppend(parts.get, strSlice(s, segStart.get, p)) } ~ { : unit })(unit);
+          parts := listAppend(parts.get, esc);
+          segStart := p + 1
+        } ~ { : unit })(unit);
+       i +:= 1;
+       loop()
+     })(unit)
+  };
+  loop();
+  ({ : segStart.get < n; parts := listAppend(parts.get, strSlice(s, segStart.get, n)) } ~ { : unit })(unit);
+  strJoin("", parts.get)
+};
+
+`vdomRenderHtml = { VNode`node ~>> String :
+  node | (
+    { : $ = VNode.vText `s; htmlEscape(s) } ~
+    { : $ = VNode.vRawHtml `s; s } ~
+    { : $ = VNode.vElem `el;
+      `parts = local List(String) ["<" + el.tag];
+      ({ : el.key.length > 0;
+         parts := listAppend(parts.get, " data-w-key=\"" + htmlEscape(el.key) + "\"")
+       } ~ { : unit })(unit);
+      for `at in el.attrs do
+        parts := listAppend(parts.get, " " + at.name + "=\"" + htmlEscape(at.val) + "\"")
+      od;
+      ({ : VOID_HTML_TAGS.has(el.tag) = Bool.true;
+         parts := listAppend(parts.get, ">");
+         strJoin("", parts.get)
+       } ~
+       { :
+         parts := listAppend(parts.get, ">");
+         for `ch in el.children do
+           parts := listAppend(parts.get, vdomRenderHtml(ch))
+         od;
+         parts := listAppend(parts.get, "</" + el.tag + ">");
+         strJoin("", parts.get)
+       })(unit)
+    } ~
+    { : "" }
+  )
+};
+
+# --- Structural Equality on VNode (promotes to pure `=>>`) ---
+
+`vattrsToMap = { List(VAttr)`attrs ~>> Map(String, String) :
+  `m = local Map(String, String) emptyMap;
+  for `a in attrs do
+    m := m.get.put(a.name, a.val)
+  od;
+  m.get
+};
+
+`vattrsEq = { List(VAttr)`a * List(VAttr)`b ~>> Bool :
+  `ma = vattrsToMap(a);
+  `mb = vattrsToMap(b);
+  ({ : ma.size ≠ mb.size; Bool.false } ~
+   { :
+     `ok = local(Bool, Bool.true);
+     for `k in ma.keys do
+       ({ : ok.get = Bool.false; unit } ~
+        { : mb.has(k) = Bool.false; ok := Bool.false } ~
+        { : ma.get(k) ≠ mb.get(k); ok := Bool.false } ~
+        { : unit })(unit)
+     od;
+     ok.get
+   })(unit)
+};
+
+`vnodeEq = { VNode`a * VNode`b ~>> Bool :
+  a | (
+    { : $ = VNode.vText `sa;
+      b | ({ : $ = VNode.vText `sb; sa == sb } ~ { : Bool.false })
+    } ~
+    { : $ = VNode.vRawHtml `sa;
+      b | ({ : $ = VNode.vRawHtml `sb; sa == sb } ~ { : Bool.false })
+    } ~
+    { : $ = VNode.vElem `ea;
+      b | (
+        { : $ = VNode.vElem `eb;
+          ({ : ea.tag ≠ eb.tag; Bool.false } ~
+           { : ea.key ≠ eb.key; Bool.false } ~
+           { : vattrsEq(ea.attrs, eb.attrs) = Bool.false; Bool.false } ~
+           { : ea.children.length ≠ eb.children.length; Bool.false } ~
+           { :
+             `ok = local(Bool, Bool.true);
+             `i = local Nat 0;
+             `n = ea.children.length;
+             `loop = { :
+               ({ : ok.get = Bool.false; unit } ~
+                { : i.get >= n; unit } ~
+                { :
+                  ({ : vnodeEq(ea.children.at(i.get), eb.children.at(i.get)) = Bool.false;
+                     ok := Bool.false
+                   } ~ { : unit })(unit);
+                  i +:= 1;
+                  loop()
+                })(unit)
+             };
+             loop();
+             ok.get
+           })(unit)
+        } ~
+        { : Bool.false }
+      )
+    } ~
+    { : Bool.false }
+  )
+};
+
+# --- Wire JSON Encoder for VNode (`wombat.std.json`) ---
+
+`vnodeToJson = { VNode`node ~>> JsonVal :
+  node | (
+    { : $ = VNode.vText `s;
+      jObjPairs([
+        ("t", JsonVal.jStr("text")),
+        ("v", JsonVal.jStr(s))
+      ])
+    } ~
+    { : $ = VNode.vRawHtml `s;
+      jObjPairs([
+        ("t", JsonVal.jStr("raw")),
+        ("v", JsonVal.jStr(s))
+      ])
+    } ~
+    { : $ = VNode.vElem `el;
+      `attrPairs = local List(Any) [];
+      for `at in el.attrs do
+        attrPairs := listAppend(attrPairs.get, (at.name, JsonVal.jStr(at.val)))
+      od;
+      `childJs = local List(Any) [];
+      for `ch in el.children do
+        childJs := listAppend(childJs.get, vnodeToJson(ch))
+      od;
+      `base = [
+        ("t", JsonVal.jStr("el")),
+        ("tag", JsonVal.jStr(el.tag)),
+        ("a", jObjPairs(attrPairs.get)),
+        ("c", JsonVal.jArr(childJs.get))
+      ];
+      `fields = ({ : el.key.length > 0; listAppend(base, ("k", JsonVal.jStr(el.key))) } ~ { : base })(unit);
+      jObjPairs(fields)
+    } ~
+    { : jNullVal }
+  )
+};
+
+%^export all

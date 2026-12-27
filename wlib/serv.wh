@@ -1,0 +1,17 @@
+%/include wombat.wh
+%/include std/json.wh
+%/include serv/vdom.wh
+%/include serv/diff.wh
+%/include serv/live.wh
+%/include serv/transport.wh
+%/include serv/pg.wh
+
+# wlib/serv.wh -- Umbrella header for Wombat4 Server & Pure LiveView Core (`wombat-serv`)
+#
+# Compile programs against core `wombat` using `-I ../wombat-serv/wlib`:
+#   ../wombat/build/wombat_c -I wlib check ../wombat/wlib examples/counter_live.w
+#   ../wombat/build/wombat_c -I wlib check-tla ../wombat/wlib examples/checkout_live.w
+
+%^package wombat.serv
+
+%^export all

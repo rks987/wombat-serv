@@ -1,0 +1,126 @@
+# wlib/serv/transport.wh -- OTP Port / Line-Framed Stdio Worker Transport for Wombat4 LiveView
+#
+# Turns any pure `LiveApp` into a compiled native Wombat4 worker binary speaking
+# newline-delimited JSON over stdin/stdout (an Erlang/OTP `Port`):
+#
+#   -> {"op":"mount","params":{...}}
+#   <- {"type":"mounted","seq":0,"html":"<!doctype html>...","body":"<main ...>"}
+#
+#   -> {"op":"event","name":"inc","params":{...}}
+#   <- {"type":"patch","seq":1,"ops":[...],"effects":[...]}
+#
+#   -> {"op":"info","topic":"counter","event":"updated","payload":"3"}
+#   <- {"type":"patch","seq":2,"ops":[...],"effects":[...]}
+#
+#   -> {"op":"ping"}
+#   <- {"type":"pong"}
+#
+#   -> {"op":"quit"}   (or stdin EOF) -> clean exit
+
+%^package wombat.serv.transport
+
+%^import wombat.std.string
+%^import wombat.std.list
+%^import wombat.std.map
+%^import wombat.std.json
+%^import wombat.std.io
+%^import wombat.serv.vdom
+%^import wombat.serv.diff
+%^import wombat.serv.live
+
+`extractStringParams = { JsonVal`jv ~>> Map(String, String) :
+  `pm = local Map(String, String) emptyMap;
+  jv | (
+    { : $ = JsonVal.jObj `m;
+      for `k in m.keys do
+        `vStr = m.get(k) | (
+          { : $ = JsonVal.jStr `s; s } ~
+          { : $ = JsonVal.jInt `n; toString(n) } ~
+          { : $ = JsonVal.jBool `b; ({ : b = Bool.true; "true" } ~ { : "false" })(unit) } ~
+          { : "" }
+        );
+        pm := pm.get.put(k, vStr)
+      od;
+      unit
+    } ~
+    { : unit }
+  );
+  pm.get
+};
+
+`liveEncodeMountedFrame = { LiveSession`sess ~>> String :
+  `frame = jObjPairs([
+    ("type", JsonVal.jStr("mounted")),
+    ("seq", JsonVal.jInt(sess.seq)),
+    ("html", JsonVal.jStr(liveRenderPage(sess))),
+    ("body", JsonVal.jStr(vdomRenderHtml(sess.tree)))
+  ]);
+  jsonEncode(frame)
+};
+
+# Process one newline-delimited JSON request line, returning `(continue, nextSession, responseJson)`.
+`liveHandlePortLine = { LiveSession`sess * LiveApp`app * String`rawLine ~>> (Bool * LiveSession * String) :
+  `trimmed = strTrim(rawLine);
+  ({ : trimmed.length = 0; (Bool.true, sess, "") } ~
+   { :
+     (`ok, `jv) = jsonParse(trimmed);
+     ({ : ok = Bool.false;
+        (Bool.true, sess, "{\"type\":\"error\",\"msg\":\"invalid json\"}")
+      } ~
+      { :
+        `op = jAsStr(jGet(jv, "op"), "");
+        `typ = jAsStr(jGet(jv, "type"), "");
+        `cmd = ({ : op.length > 0; op } ~ { : typ })(unit);
+        ({ : cmd = "quit"; (Bool.false, sess, "{\"type\":\"bye\"}") } ~
+         { : cmd = "ping"; (Bool.true, sess, "{\"type\":\"pong\"}") } ~
+         { : cmd = "mount";
+           `ps = extractStringParams(jGet(jv, "params"));
+           `ns = liveMount(app, ps);
+           (Bool.true, ns, liveEncodeMountedFrame(ns))
+         } ~
+         { : cmd = "event";
+           `evName = jAsStr(jGet(jv, "name"), "");
+           ({ : evName.length = 0;
+              (Bool.true, sess, "{\"type\":\"error\",\"msg\":\"missing event name\"}")
+            } ~
+            { :
+              `ps = extractStringParams(jGet(jv, "params"));
+              `res = liveStep(sess, liveEvent(evName, ps));
+              (Bool.true, res.session, liveEncodePatchFrame(res))
+            })(unit)
+         } ~
+         { : cmd = "info";
+           `topic = jAsStr(jGet(jv, "topic"), "");
+           `ev = jAsStr(jGet(jv, "event"), "");
+           `payload = jAsStr(jGet(jv, "payload"), "");
+           `ps = emptyMap.put("topic", topic).put("event", ev).put("payload", payload);
+           `res = liveStep(sess, liveEvent("__pubsub:" + topic + ":" + ev, ps));
+           (Bool.true, res.session, liveEncodePatchFrame(res))
+         } ~
+         { : (Bool.true, sess, "{\"type\":\"error\",\"msg\":\"unknown op\"}") })(unit)
+      })(unit)
+   })(unit)
+};
+
+# Main stdio OTP-Port loop for a compiled native Wombat4 LiveView worker
+`liveServeStdio = { LiveApp`app ~>> Unit :
+  `sessRef = local(LiveSession, liveMount(app, emptyMap));
+  `running = local(Bool, Bool.true);
+  `loop = { :
+    ({ : running.get = Bool.false; unit } ~
+     { :
+       `line = readStdinLine(unit);
+       ({ : line.length = 0; running := Bool.false } ~
+        { :
+          (`keepGoing, `nextSess, `resp) = liveHandlePortLine(sessRef.get, app, line);
+          sessRef := nextSess;
+          ({ : resp.length > 0; writeStdout(resp + "\n") } ~ { : unit })(unit);
+          ({ : keepGoing = Bool.false; running := Bool.false } ~ { : loop() })(unit)
+        })(unit)
+     })(unit)
+  };
+  loop();
+  unit
+};
+
+%^export all

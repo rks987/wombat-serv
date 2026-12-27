@@ -1,0 +1,342 @@
+# wlib/serv/pg.wh -- Wombat4 PostgreSQL Integration (Schemas, Parameterized Queries,
+#                    ActionStream Cursors, ACID `~>` Transactions & LISTEN/NOTIFY)
+#
+# Backed by the zero-UB C99 `libpq` driver (`build/wombat_pg`, linked with `-lpq`):
+#   - `PgTable` / `PgCol`: declarative table schemas generating SQL DDL (`pgCreateTableSql`).
+#   - `PgStmt`: parameterized `$1, $2, ...` statements executed via `PQexecParams` (zero SQLi).
+#   - `pgQueryOne`: partial action (`~>`) failing cleanly on 0 rows (no NULL/nil).
+#   - `pgStream`: `ActionStream(PgRow)` cursor consumable with `for `row in ... do ... od`.
+#   - `pgTx`: maps Wombat4 partial-action (`~>`) failure directly onto Postgres `BEGIN`/`ROLLBACK`.
+#   - `pgNotify` / `pgListenOnce`: real Postgres `LISTEN`/`NOTIFY` pubsub.
+
+%^package wombat.serv.pg
+
+%^import wombat.std.string
+%^import wombat.std.list
+%^import wombat.std.map
+%^import wombat.std.json
+%^import wombat.std.io
+%^import wombat.serv.live
+
+# --- 1. Typed Table Schemas & SQL DDL Generator (promotes to pure `=>>`) ---
+
+`PgCol = < :
+  `name : String;
+  `sqlType : String;
+  `notNull : Bool;
+  `primaryKey : Bool;
+  `unique : Bool;
+  `checkExpr : String;
+  `defaultExpr : String;
+>;
+
+`PgTable = < :
+  `name : String;
+  `cols : List(PgCol);
+>;
+
+`pgCol = { String`name * String`sqlType * Bool`notNull * Bool`pk * Bool`uniq * String`chk * String`def =>> PgCol :
+  @<PgCol :
+    name = name; sqlType = sqlType; notNull = notNull;
+    primaryKey = pk; unique = uniq; checkExpr = chk; defaultExpr = def;
+  >
+};
+
+`pgColSerialPk = { String`name =>> PgCol :
+  pgCol(name, "SERIAL", Bool.true, Bool.true, Bool.false, "", "")
+};
+
+`pgColText = { String`name * Bool`notNull =>> PgCol :
+  pgCol(name, "TEXT", notNull, Bool.false, Bool.false, "", "")
+};
+
+`pgColUniqueText = { String`name =>> PgCol :
+  pgCol(name, "TEXT", Bool.true, Bool.false, Bool.true, "", "")
+};
+
+`pgColInt = { String`name * Bool`notNull * String`def =>> PgCol :
+  pgCol(name, "INTEGER", notNull, Bool.false, Bool.false, "", def)
+};
+
+`pgColCheckInt = { String`name * String`checkExpr * String`def =>> PgCol :
+  pgCol(name, "INTEGER", Bool.true, Bool.false, Bool.false, checkExpr, def)
+};
+
+`pgColBool = { String`name * Bool`def =>> PgCol :
+  `ds = ({ : def = Bool.true; "TRUE" } ~ { : "FALSE" })(unit);
+  pgCol(name, "BOOLEAN", Bool.true, Bool.false, Bool.false, "", ds)
+};
+
+`pgTable = { String`name * List(PgCol)`cols =>> PgTable :
+  @<PgTable : name = name; cols = cols;>
+};
+
+`pgColDdl = { PgCol`c ~>> String :
+  `parts = local List(String) [c.name, c.sqlType];
+  ({ : c.primaryKey = Bool.true; parts := listAppend(parts.get, "PRIMARY KEY") } ~ { : unit })(unit);
+  ({ : c.notNull = Bool.true; c.primaryKey = Bool.false; parts := listAppend(parts.get, "NOT NULL") } ~ { : unit })(unit);
+  ({ : c.unique = Bool.true; parts := listAppend(parts.get, "UNIQUE") } ~ { : unit })(unit);
+  ({ : c.defaultExpr.length > 0; parts := listAppend(parts.get, "DEFAULT " + c.defaultExpr) } ~ { : unit })(unit);
+  ({ : c.checkExpr.length > 0; parts := listAppend(parts.get, "CHECK (" + c.checkExpr + ")") } ~ { : unit })(unit);
+  strJoin(" ", parts.get)
+};
+
+`pgCreateTableSql = { PgTable`tbl ~>> String :
+  `colDefs = local List(String) [];
+  for `c in tbl.cols do
+    colDefs := listAppend(colDefs.get, "  " + pgColDdl(c))
+  od;
+  "CREATE TABLE IF NOT EXISTS " + tbl.name + " (\n" + strJoin(",\n", colDefs.get) + "\n)"
+};
+
+# --- 2. Parameterized Statements & Typed Rows ---
+
+`PgStmt = < :
+  `sql : String;
+  `params : List(String);
+>;
+
+`pgStmt = { String`sql * List(String)`params =>> PgStmt :
+  @<PgStmt : sql = sql; params = params;>
+};
+
+`pgSql = { String`sql =>> PgStmt :
+  @<PgStmt : sql = sql; params = [];>
+};
+
+`PgRow = < :
+  `cols : List(String);
+  `values : Map(String, String);
+  `nulls : FinSet(String);
+>;
+
+`PgResult = < :
+  `cols : List(String);
+  `rows : List(PgRow);
+  `affected : Int;
+>;
+
+`pgRowIsNull = { PgRow`row * String`col =>> Bool :
+  row.nulls.has(col)
+};
+
+`pgRowStr = { PgRow`row * String`col => String :
+  row.nulls.has(col) = Bool.false;
+  row.values.has(col) = Bool.true;
+  row.values.get(col)
+};
+
+`pgRowStrOr = { PgRow`row * String`col * String`def =>> String :
+  ({ : row.nulls.has(col) = Bool.false; row.values.has(col) = Bool.true; row.values.get(col) } ~ { : def })(unit)
+};
+
+`pgRowInt = { PgRow`row * String`col => Int :
+  `s = pgRowStr(row, col);
+  parseInt(s)
+};
+
+`pgRowIntOr = { PgRow`row * String`col * Int`def =>> Int :
+  ({ : pgRowInt(row, col) } ~ { : def })(unit)
+};
+
+`pgRowBool = { PgRow`row * String`col => Bool :
+  `s = pgRowStr(row, col);
+  ({ : s = "t"; Bool.true } ~
+   { : s = "true"; Bool.true } ~
+   { : s = "f"; Bool.false } ~
+   { : s = "false"; Bool.false } ~
+   { : @⊥ })(unit)
+};
+
+# --- 3. Connection, Wire Helpers & Live `libpq` Actions ---
+
+`PgConn = < :
+  `bin : String;
+  `dsn : String;
+>;
+
+`pgConn = { String`bin * String`dsn =>> PgConn :
+  @<PgConn : bin = bin; dsn = dsn;>
+};
+
+`pgReqSeq = static(Nat, 0);
+
+`pgParamsToJson = { List(String)`ps ~>> JsonVal :
+  `xs = local List(Any) [];
+  for `p in ps do
+    xs := listAppend(xs.get, JsonVal.jStr(p))
+  od;
+  JsonVal.jArr(xs.get)
+};
+
+`pgDecodeResultObj = { JsonVal`jv ~>> PgResult :
+  `rawCols = jAsArr(jGet(jv, "cols"));
+  `cols = local List(String) [];
+  for `rc in rawCols do
+    cols := listAppend(cols.get, jAsStr(rc, ""))
+  od;
+  `colList = cols.get;
+  `rawRows = jAsArr(jGet(jv, "rows"));
+  `rows = local List(PgRow) [];
+  for `rr in rawRows do
+    `cells = jAsArr(rr);
+    `vals = local Map(String, String) emptyMap;
+    `nulls = local FinSet(String) emptyFinSet;
+    `i = local Nat 0;
+    `cn = colList.length;
+    `cLoop = { :
+      ({ : i.get >= cn; unit } ~
+       { :
+         `ci = i.get;
+         `cname = colList.at(ci);
+         `cell = ({ : ci < cells.length; cells.at(ci) } ~ { : jNullVal })(unit);
+         cell | (
+           { : $ = JsonVal.jNull _; nulls := nulls.get.add(cname); unit } ~
+           { : $ = JsonVal.jStr `sv; vals := vals.get.put(cname, sv); unit } ~
+           { : $ = JsonVal.jInt `iv; vals := vals.get.put(cname, toString(iv)); unit } ~
+           { : $ = JsonVal.jBool `bv;
+             `bs = ({ : bv = Bool.true; "true" } ~ { : "false" })(unit);
+             vals := vals.get.put(cname, bs); unit
+           } ~
+           { : nulls := nulls.get.add(cname); unit }
+         );
+         i +:= 1;
+         cLoop()
+       })(unit)
+    };
+    cLoop();
+    rows := listAppend(rows.get, @<PgRow : cols = colList; values = vals.get; nulls = nulls.get;>)
+  od;
+  `aff = jAsInt(jGet(jv, "affected"), 0);
+  @<PgResult : cols = colList; rows = rows.get; affected = aff;>
+};
+
+`pgRunRaw = { PgConn`conn * JsonVal`reqJson ~> JsonVal :
+  pgReqSeq +:= 1;
+  `tag = toString(getPid(unit)) + "_" + toString(pgReqSeq.get);
+  `reqPath = "/tmp/wombat_pg_req_" + tag + ".json";
+  `outPath = "/tmp/wombat_pg_out_" + tag + ".json";
+  writeFile(reqPath, jsonEncode(reqJson));
+  `rc = runCmd([conn.bin, "--dsn", conn.dsn, "--req-file", reqPath, "--out-file", outPath]);
+  `respStr = ({ : fileExists(outPath) = Bool.true; readFile(outPath) } ~ { : "" })(unit);
+  ({ : fileExists(reqPath) = Bool.true; removeFile(reqPath) } ~ { : unit })(unit);
+  ({ : fileExists(outPath) = Bool.true; removeFile(outPath) } ~ { : unit })(unit);
+  rc = 0;
+  (`okP, `jv) = jsonParse(respStr);
+  okP = Bool.true;
+  jAsBool(jGet(jv, "ok"), Bool.false) = Bool.true;
+  jv
+};
+
+`pgExec = { PgConn`conn * PgStmt`stmt ~> PgResult :
+  `req = jObjPairs([
+    ("op", JsonVal.jStr("query")),
+    ("sql", JsonVal.jStr(stmt.sql)),
+    ("params", pgParamsToJson(stmt.params))
+  ]);
+  `jv = pgRunRaw(conn, req);
+  pgDecodeResultObj(jv)
+};
+
+`pgQuery = { PgConn`conn * PgStmt`stmt ~> List(PgRow) :
+  `res = pgExec(conn, stmt);
+  res.rows
+};
+
+# Single-row lookup: fails cleanly (`Empty`) if 0 rows match (no NULL / nil!)
+`pgQueryOne = { PgConn`conn * PgStmt`stmt ~> PgRow :
+  `rows = pgQuery(conn, stmt);
+  rows.length >= 1;
+  rows.at(0)
+};
+
+# Lazy `ActionStream(PgRow)` cursor (consumable with `for `row in pgStream(...) do ... od`)
+`pgStream = { PgConn`conn * PgStmt`stmt ~>> ActionStream(PgRow) :
+  `rows = ({ : pgQuery(conn, stmt) } ~ { : [] })(unit);
+  {~' PgRow :
+    for `r in rows do
+      yield(r)
+    od
+  }
+};
+
+# --- 4. Transactional `~>` ACID Block (`pgTx`) ---
+# Stages parameterized statements; if ANY Wombat4 guard inside `body` fails (`Empty`),
+# nothing is committed (and `pgTx` fails cleanly). If `body` succeeds, all staged
+# statements execute atomically inside Postgres `BEGIN ... COMMIT` (auto-`ROLLBACK`
+# on any DB constraint error, failing `pgTx` cleanly).
+
+`PgTx = < :
+  `stmts : Assignable(List(PgStmt));
+>;
+
+`txAdd = { PgTx`tx * PgStmt`stmt ~>> Unit :
+  tx.stmts := listAppend(tx.stmts.get, stmt);
+  unit
+};
+
+`pgTx = { PgConn`conn * Any`body ~> List(PgResult) :
+  `staged = local List(PgStmt) [];
+  `tx = @<PgTx : stmts = staged;>;
+  # Run user's `~>` block; if it fails, `pgTx` fails immediately without committing!
+  body(tx);
+  `stJs = local List(Any) [];
+  for `st in staged.get do
+    stJs := listAppend(stJs.get, jObjPairs([
+      ("sql", JsonVal.jStr(st.sql)),
+      ("params", pgParamsToJson(st.params))
+    ]))
+  od;
+  `req = jObjPairs([
+    ("op", JsonVal.jStr("tx")),
+    ("stmts", JsonVal.jArr(stJs.get))
+  ]);
+  `jv = pgRunRaw(conn, req);
+  `rawRes = jAsArr(jGet(jv, "results"));
+  `out = local List(PgResult) [];
+  for `r in rawRes do
+    out := listAppend(out.get, pgDecodeResultObj(r))
+  od;
+  out.get
+};
+
+# --- 5. Postgres `LISTEN` / `NOTIFY` ---
+
+`pgNotify = { PgConn`conn * String`channel * String`payload ~> Unit :
+  `req = jObjPairs([
+    ("op", JsonVal.jStr("notify")),
+    ("channel", JsonVal.jStr(channel)),
+    ("payload", JsonVal.jStr(payload))
+  ]);
+  pgRunRaw(conn, req);
+  unit
+};
+
+`pgListenOnce = { PgConn`conn * String`channel * Nat`timeoutMs * String`selfNotifyPayload ~> (Bool * String * String) :
+  `base = [
+    ("op", JsonVal.jStr("listen_once")),
+    ("channel", JsonVal.jStr(channel)),
+    ("timeoutMs", JsonVal.jInt(timeoutMs))
+  ];
+  `fields = ({ : selfNotifyPayload.length > 0;
+                listAppend(base, ("selfNotifyPayload", JsonVal.jStr(selfNotifyPayload)))
+              } ~ { : base })(unit);
+  `jv = pgRunRaw(conn, jObjPairs(fields));
+  `got = jAsBool(jGet(jv, "received"), Bool.false);
+  `ch = jAsStr(jGet(jv, "channel"), "");
+  `pl = jAsStr(jGet(jv, "payload"), "");
+  (got, ch, pl)
+};
+
+# --- 6. LiveView Declarative Postgres Effects ---
+# Executed by BEAM/OTP `WombatLive.PgWorker` (`beam/wombat_live_server.exs`)!
+
+`fxPgExec = { String`sql * List(String)`params =>> LiveEffect :
+  fxSql(sql, params)
+};
+
+`fxPgNotify = { String`channel * String`payload =>> LiveEffect :
+  fxCustom("pg_notify", channel + ":" + payload)
+};
+
+%^export all

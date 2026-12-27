@@ -1,0 +1,2 @@
+2026-12-27 06:22:58.163 AEDT [425091] LOG:  redirecting log output to logging collector process
+2026-12-27 06:22:58.163 AEDT [425091] HINT:  Future log output will appear in directory "log".

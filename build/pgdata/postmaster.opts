@@ -1,0 +1,1 @@
+/usr/bin/postgres "-D" "/home/rks/sw/wombat-serv/build/pgdata" "-k" "/home/rks/sw/wombat-serv/build/pgsock" "-h" ""
