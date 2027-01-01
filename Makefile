@@ -57,37 +57,7 @@ build/wasm/counter_wasm.js: build/counter_wasm.c c_src/wombat_wasm_live.c $(CORE
 	  -o $@
 
 serve-wasm-demo: build-wasm-counter
-	elixir -e ' \
-	  port = $(PORT); \
-	  files = %{ \
-	    "/" => {"text/html; charset=utf-8", File.read!("client/wasm_demo.html")}, \
-	    "/wombat_live.js" => {"application/javascript; charset=utf-8", File.read!("client/wombat_live.js")}, \
-	    "/wasm/counter_wasm.js" => {"application/javascript; charset=utf-8", File.read!("build/wasm/counter_wasm.js")}, \
-	    "/wasm/counter_wasm.wasm" => {"application/wasm", File.read!("build/wasm/counter_wasm.wasm")} \
-	  }; \
-	  {:ok, l} = :gen_tcp.listen(port, [:binary, packet: :raw, active: false, reuseaddr: true]); \
-	  IO.puts("[WombatWasm] Browser demo listening on http://127.0.0.1:#{port}"); \
-	  loop = fn f -> \
-	    {:ok, s} = :gen_tcp.accept(l); \
-	    spawn(fn -> \
-	      case :gen_tcp.recv(s, 0, 3000) do \
-	        {:ok, req} -> \
-	          [line | _] = String.split(req, "\r\n"); \
-	          [_, target | _] = String.split(line, " "); \
-	          path = target |> String.split("?") |> hd(); \
-	          {st, ct, body} = case Map.get(files, path) do \
-	            {c, b} -> {"200 OK", c, b}; \
-	            nil -> {"404 Not Found", "text/plain", "Not Found"} \
-	          end; \
-	          :gen_tcp.send(s, "HTTP/1.1 #{st}\r\nContent-Type: #{ct}\r\nContent-Length: #{byte_size(body)}\r\nConnection: close\r\n\r\n" <> body); \
-	        _ -> :ok \
-	      end; \
-	      :gen_tcp.close(s) \
-	    end); \
-	    f.(f) \
-	  end; \
-	  loop.(loop) \
-	'
+	elixir beam/wasm_demo_server.exs --port $(PORT)
 
 serve-counter: build/counter_worker
 	elixir beam/wombat_live_server.exs --worker build/counter_worker --port $(PORT)
