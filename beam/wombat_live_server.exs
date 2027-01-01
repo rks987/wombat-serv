@@ -133,7 +133,7 @@ defmodule WombatLive.WS do
       {:ok, len, after_len} ->
         mask_bytes = if masked == 1, do: 4, else: 0
         if byte_size(after_len) >= mask_bytes + len do
-          <<mask::binary-size(mask_bytes), payload::binary-size(len), tail::binary>> = after_len
+          <<mask::binary-size(^mask_bytes), payload::binary-size(^len), tail::binary>> = after_len
           unmasked = if masked == 1, do: unmask(payload, mask), else: payload
           decode_frames(tail, [{opcode, unmasked} | acc])
         else
@@ -303,6 +303,23 @@ defmodule WombatLive.PgWorker do
   end
 
   @impl true
+  def handle_info({port, {:data, {:noeol, chunk}}}, %{port: port} = st) do
+    chunks = Map.get(st, :chunks, [])
+    {:noreply, Map.put(st, :chunks, [chunk | chunks])}
+  end
+
+  def handle_info({port, {:data, {:eol, chunk}}}, %{port: port} = st) do
+    chunks = Map.get(st, :chunks, [])
+    line = Enum.reverse([chunk | chunks]) |> IO.iodata_to_binary()
+    case JSON.decode(line) do
+      {:ok, %{"ok" => false, "err" => err}} ->
+        IO.puts(:stderr, "[WombatLive.PgWorker] #{err}")
+      _ ->
+        IO.puts(:stderr, "[WombatLive.PgWorker] unexpected output: #{line}")
+    end
+    {:noreply, Map.put(st, :chunks, [])}
+  end
+
   def handle_info({port, {:exit_status, code}}, %{port: port} = st) do
     {:stop, {:pg_worker_exited, code}, st}
   end
@@ -340,6 +357,8 @@ defmodule WombatLive.PgListener do
         WombatLive.PubSub.broadcast_all(ch, "notify", pl)
       {:ok, %{"type" => "listening", "channels" => chs}} ->
         IO.puts("[WombatLive] PostgreSQL LISTEN active on: #{Enum.join(chs, ", ")}")
+      {:ok, %{"ok" => false, "err" => err}} ->
+        IO.puts(:stderr, "[WombatLive.PgListener] #{err}")
       _ -> :ok
     end
     {:noreply, %{st | chunks: []}}

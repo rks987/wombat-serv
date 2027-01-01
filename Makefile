@@ -72,8 +72,16 @@ serve-todos-pg: build/wombat_pg build/todos_pg_worker
 	  elixir beam/wombat_live_server.exs --worker build/todos_pg_worker --port $(PORT) --pg-bin build/wombat_pg --pg-dsn "$$DATABASE_URL" --pg-listen wombat_todos; \
 	else \
 	  PGDATA="$$(pwd)/build/pgdata"; PGSOCK="$$(pwd)/build/pgsock"; mkdir -p "$$PGSOCK"; \
-	  if [ ! -f "$$PGDATA/PG_VERSION" ]; then initdb -D "$$PGDATA" --auth=trust --no-locale --encoding=UTF8 >/dev/null; fi; \
-	  pg_ctl -D "$$PGDATA" -l build/pg.log -o "-k $$PGSOCK -h ''" start >/dev/null; \
+	  if [ ! -f "$$PGDATA/PG_VERSION" ] || [ ! -d "$$PGDATA/pg_notify" ]; then \
+	    rm -rf "$$PGDATA"; \
+	    initdb -D "$$PGDATA" --auth=trust --no-locale --encoding=UTF8 >/dev/null || exit 1; \
+	  fi; \
+	  chmod 700 "$$PGDATA"; \
+	  if ! pg_ctl -D "$$PGDATA" -l build/pg.log -o "-k $$PGSOCK -h ''" start >/dev/null; then \
+	    echo "[serve-todos-pg] PostgreSQL failed to start; see build/pg.log:" >&2; \
+	    tail -n 20 build/pg.log >&2; \
+	    exit 1; \
+	  fi; \
 	  trap 'pg_ctl -D "$$PGDATA" stop -m fast >/dev/null 2>&1 || true' EXIT INT TERM; \
 	  DSN="host=$$PGSOCK dbname=postgres"; \
 	  elixir beam/wombat_live_server.exs --worker build/todos_pg_worker --port $(PORT) --pg-bin build/wombat_pg --pg-dsn "$$DSN" --pg-listen wombat_todos; \
