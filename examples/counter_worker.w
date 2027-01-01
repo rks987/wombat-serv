@@ -1,11 +1,15 @@
-%/include serv.wh
-# examples/counter_worker.w -- Live BEAM/OTP Port Worker for the Wombat4 Counter LiveView
+%/include serv/secure.wh
+%^secure
+# examples/counter_worker.w -- %^secure Zero-Authority BEAM/OTP Port Worker (Counter LiveView)
 #
 # Compile & serve with BEAM/OTP:
 #   make serve-counter   (opens http://localhost:4000)
 #
-# Open two browser tabs: clicking +/- in one tab broadcasts via BEAM PubSub
-# (`fxBroadcast`) and patches the other tab in real time!
+# Security guarantees (verified by `wombat_c -I wlib check --secure`):
+#   - Zero ambient `wombat.std.io`, zero `static` globals, zero `runCmd` / FS / Net authority.
+#   - Only OS capability is `PortCap` (`stdin`/`stdout` OTP Port channel).
+#   - Untrusted query/PubSub integers pass through `validateSignedInt` (`validate*` sanitizer).
+#   - Client clicks (`onClientEvent`) and BEAM PubSub (`onPubSub`) use separate trust channels.
 
 `CounterLiveState = < :
   `count : Int;
@@ -13,12 +17,29 @@
   `syncNote : String;
 >;
 
-`counterMount = { Map(String, String)`params =>> CounterLiveState :
-  `initC = ({ : params.has("start") = Bool.true; parseInt(params.get("start")) } ~ { : 0 })(unit);
-  @<CounterLiveState : count = initC; locked = Bool.false; syncNote = "Connected (BEAM/OTP + Wombat4)";>
+`validateSignedInt = { Untrusted`u * Int`minV * Int`maxV ~>> Outcome :
+  `s = strTrim(u.raw);
+  ({ : s.length = 0; Outcome.err(ParseFault.emptyInput("empty int")) } ~
+   { : s.length > 12; Outcome.err(ParseFault.tooLong("int too long")) } ~
+   { :
+     ({ : `v = parseInt(s);
+          ({ : v < minV; Outcome.err(ParseFault.badNumber("below min")) } ~
+           { : v > maxV; Outcome.err(ParseFault.badNumber("above max")) } ~
+           { : Outcome.ok(v) })(unit)
+      } ~
+      { : Outcome.err(ParseFault.badNumber("invalid integer")) })(unit)
+   })(unit)
 };
 
-`onInc = onEvent("inc", { CounterLiveState`s * LiveEvent _ =>> (CounterLiveState * List(LiveEffect)) :
+`counterMount = { Map(String, String)`params =>> CounterLiveState :
+  `initC = validateSignedInt(liveQueryUntrusted(params, "start", "0"), 0 - 1000000, 1000000) | (
+    { : $ = Outcome.ok `n; n } ~
+    { : 0 }
+  );
+  @<CounterLiveState : count = initC; locked = Bool.false; syncNote = "Connected (%^secure BEAM/OTP + Wombat4)";>
+};
+
+`onInc = onClientEvent("inc", { CounterLiveState`s * LiveEvent _ =>> (CounterLiveState * List(LiveEffect)) :
   ({ : s.locked = Bool.true; (s, []) } ~
    { :
      `nxt = @<CounterLiveState : count = s.count + 1; locked = s.locked; syncNote = "Updated locally";>;
@@ -26,7 +47,7 @@
    })(unit)
 });
 
-`onDec = onEvent("dec", { CounterLiveState`s * LiveEvent _ =>> (CounterLiveState * List(LiveEffect)) :
+`onDec = onClientEvent("dec", { CounterLiveState`s * LiveEvent _ =>> (CounterLiveState * List(LiveEffect)) :
   ({ : s.locked = Bool.true; (s, []) } ~
    { :
      `nxt = @<CounterLiveState : count = s.count - 1; locked = s.locked; syncNote = "Updated locally";>;
@@ -34,13 +55,13 @@
    })(unit)
 });
 
-`onToggleLock = onEvent("toggle_lock", { CounterLiveState`s * LiveEvent _ =>> (CounterLiveState * List(LiveEffect)) :
+`onToggleLock = onClientEvent("toggle_lock", { CounterLiveState`s * LiveEvent _ =>> (CounterLiveState * List(LiveEffect)) :
   `fl = ({ : s.locked = Bool.true; Bool.false } ~ { : Bool.true })(unit);
   `note = ({ : fl = Bool.true; "Locked" } ~ { : "Unlocked" })(unit);
   (@<CounterLiveState : count = s.count; locked = fl; syncNote = note;>, [])
 });
 
-`onReset = onEvent("reset", { CounterLiveState`s * LiveEvent _ =>> (CounterLiveState * List(LiveEffect)) :
+`onReset = onClientEvent("reset", { CounterLiveState`s * LiveEvent _ =>> (CounterLiveState * List(LiveEffect)) :
   ({ : s.locked = Bool.true; (s, []) } ~
    { :
      `nxt = @<CounterLiveState : count = 0; locked = Bool.false; syncNote = "Reset to 0";>;
@@ -48,8 +69,12 @@
    })(unit)
 });
 
-`onPubSubSync = onEvent("__pubsub:counter:updated", { CounterLiveState`s * LiveEvent`ev =>> (CounterLiveState * List(LiveEffect)) :
-  `v = ({ : parseInt(liveParam(ev, "payload", "0")) } ~ { : s.count })(unit);
+# Server-only PubSub channel (cannot be forged by a browser WebSocket client!)
+`onPubSubSync = onPubSub("counter", "updated", { CounterLiveState`s * LiveEvent`ev =>> (CounterLiveState * List(LiveEffect)) :
+  `v = validateSignedInt(liveParamUntrusted(ev, "payload", ""), 0 - 1000000, 1000000) | (
+    { : $ = Outcome.ok `n; n } ~
+    { : s.count }
+  );
   (@<CounterLiveState : count = v; locked = s.locked; syncNote = "Synced via BEAM PubSub";>, [])
 });
 
@@ -81,4 +106,9 @@
   render = counterRender;
 >;
 
-liveServeStdio(CounterWorkerApp)
+`runCounterWorker = { RootCap`root ~>>[' needs(PortCap) ] Unit :
+  liveServePort(CounterWorkerApp, capPort(root))
+};
+
+runCounterWorker(rootCapFromOs(unit));
+unit

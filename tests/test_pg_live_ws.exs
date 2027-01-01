@@ -1,5 +1,5 @@
 #!/usr/bin/env elixir
-# tests/test_pg_live_ws.exs -- Full-Stack Live Test: Wombat4 LiveView + BEAM/OTP + PostgreSQL 18
+# tests/test_pg_live_ws.exs -- Full-Stack %^secure Live Test: Zero-Authority Wombat4 + BEAM/OTP + PostgreSQL 18
 #
 # Usage:
 #   elixir tests/test_pg_live_ws.exs <todos_pg_worker_bin> <wombat_pg_bin> <pg_dsn>
@@ -78,7 +78,7 @@ defmodule PgWsClient do
     JSON.decode!(payload)
   end
 
-  def recv_until_contains(sock, needle, attempts \\ 5) do
+  def recv_until_contains(sock, needle, attempts \\ 8) do
     msg = ws_recv_json(sock, 4_000)
     enc = JSON.encode!(msg)
     if String.contains?(enc, needle) do
@@ -129,26 +129,36 @@ PgWsClient.wait_listening(tcp_port)
 Process.sleep(250)
 
 try do
-  # 1. Initial SSR from empty Postgres table
+  # 1. Initial SSR hydrated via BEAM `fxPgTx("init_todos", ...)` -> zero worker `runCmd`!
   html0 = PgWsClient.http_get(tcp_port, "/")
   true = String.contains?(html0, "Wombat4 + BEAM/OTP + PostgreSQL Todos")
   true = String.contains?(html0, "0 item(s)")
 
-  # 2. Open two live WebSocket tabs
+  # 2. Query-string pg_bin/pg_dsn overwrite attempt MUST be ignored!
+  html_spoof = PgWsClient.http_get(tcp_port, "/?pg_bin=/bin/false&pg_dsn=host=/nonexistent")
+  true = String.contains?(html_spoof, "0 item(s)")
+
+  # 3. Open two live WebSocket tabs
   tab1 = PgWsClient.ws_connect(tcp_port)
   tab2 = PgWsClient.ws_connect(tcp_port)
 
-  # 3. Tab 1 adds a todo -> persisted in Postgres -> Postgres NOTIFY wakes PgListener -> BOTH tabs patch live!
+  # 4. Tab 1 adds a todo -> persisted via BEAM PgWorker -> Postgres NOTIFY -> BOTH tabs patch via `fxPgQuery`!
   PgWsClient.ws_send_json(tab1, %{"type" => "event", "name" => "add", "params" => %{"title" => "Ship Wombat4 + Postgres"}})
   _t1_ok = PgWsClient.recv_until_contains(tab1, "Ship Wombat4 + Postgres")
   _t2_ok = PgWsClient.recv_until_contains(tab2, "Ship Wombat4 + Postgres")
 
-  # 4. Reload SSR (`GET /`) -> persisted directly in PostgreSQL 18!
+  # 5. Reload SSR (`GET /`) -> persisted directly in PostgreSQL 18 (hydrated via `fxPgTx` + `db_reply`)!
   html1 = PgWsClient.http_get(tcp_port, "/")
   true = String.contains?(html1, "Ship Wombat4 + Postgres")
   true = String.contains?(html1, "1 item(s)")
 
-  # 5. External out-of-band PostgreSQL INSERT + NOTIFY (via psql!) -> live browser tabs patch automatically!
+  # 6. Invalid non-numeric id on delete rejected cleanly by `validatePosNat` (row remains intact!)
+  PgWsClient.ws_send_json(tab1, %{"type" => "event", "name" => "delete", "params" => %{"id" => "1; DROP TABLE todos"}})
+  _bad_del = PgWsClient.ws_recv_json(tab1)
+  html_still = PgWsClient.http_get(tcp_port, "/")
+  true = String.contains?(html_still, "1 item(s)")
+
+  # 7. External out-of-band PostgreSQL INSERT + NOTIFY (via psql!) -> live browser tabs patch automatically!
   {_, 0} =
     System.cmd("psql", [
       pg_dsn,
@@ -160,7 +170,7 @@ try do
 
   :gen_tcp.close(tab1)
   :gen_tcp.close(tab2)
-  IO.puts("[pg-live-ws] Full-Stack Wombat4 + BEAM/OTP + PostgreSQL 18 LISTEN/NOTIFY OK")
+  IO.puts("[pg-live-ws] Full-Stack %^secure Zero-Authority Wombat4 + BEAM/OTP + PostgreSQL 18 LISTEN/NOTIFY OK")
 after
   if Port.info(srv) != nil do
     case Port.info(srv, :os_pid) do

@@ -1,21 +1,13 @@
-# wlib/serv/transport.wh -- OTP Port / Line-Framed Stdio Worker Transport for Wombat4 LiveView
+# wlib/serv/transport.wh -- %^secure Capability-Scoped OTP Port / WASM Frame Transport
 #
-# Turns any pure `LiveApp` into a compiled native Wombat4 worker binary speaking
-# newline-delimited JSON over stdin/stdout (an Erlang/OTP `Port`):
-#
-#   -> {"op":"mount","params":{...}}
-#   <- {"type":"mounted","seq":0,"html":"<!doctype html>...","body":"<main ...>"}
-#
-#   -> {"op":"event","name":"inc","params":{...}}
-#   <- {"type":"patch","seq":1,"ops":[...],"effects":[...]}
-#
-#   -> {"op":"info","topic":"counter","event":"updated","payload":"3"}
-#   <- {"type":"patch","seq":2,"ops":[...],"effects":[...]}
-#
-#   -> {"op":"ping"}
-#   <- {"type":"pong"}
-#
-#   -> {"op":"quit"}   (or stdin EOF) -> clean exit
+# Zero ambient `wombat.std.io`, zero `static` globals:
+#   - Uses `PortCap` (`portReadUntrusted`, `portWriteLine`) from `wlib/std/cap.wh`.
+#   - Strictly separates untrusted browser `"params"` / `"op":"event"` (`.client`) from
+#     trusted BEAM `"session"` / `"op":"info"` (`.server`: PubSub, timers, `db_reply`).
+#   - Rejects reserved `"__"`-prefixed event names & parameter keys from client frames.
+#   - Works identically over real OS stdio (`capPort(rootCapFromOs(unit))`), in-memory
+#     deterministic simulator tests (`simPortCap(lines)`), and Emscripten WASM bridges
+#     (calling pure `liveHandlePortLine` directly).
 
 %^package wombat.serv.transport
 
@@ -23,10 +15,30 @@
 %^import wombat.std.list
 %^import wombat.std.map
 %^import wombat.std.json
-%^import wombat.std.io
+%^import wombat.std.cap
+%^import wombat.std.sec
 %^import wombat.serv.vdom
 %^import wombat.serv.diff
+%^import wombat.serv.pg_schema
 %^import wombat.serv.live
+
+# Closed OTP Port protocol automaton (verified statically under `%^secure`)
+`LivePortProto = @<ProtocolSpec :
+  name = "LivePort";
+  initState = .init;
+  terminalStates = [.closed];
+  edges = [
+    @<ProtoEdge : fromState = .init; opName = "mount"; toState = .active; >,
+    @<ProtoEdge : fromState = .init; opName = "ping"; toState = .init; >,
+    @<ProtoEdge : fromState = .init; opName = "quit"; toState = .closed; >,
+    @<ProtoEdge : fromState = .active; opName = "mount"; toState = .active; >,
+    @<ProtoEdge : fromState = .active; opName = "event"; toState = .active; >,
+    @<ProtoEdge : fromState = .active; opName = "info"; toState = .active; >,
+    @<ProtoEdge : fromState = .active; opName = "render"; toState = .active; >,
+    @<ProtoEdge : fromState = .active; opName = "ping"; toState = .active; >,
+    @<ProtoEdge : fromState = .active; opName = "quit"; toState = .closed; >
+  ];
+>;
 
 `extractStringParams = { JsonVal`jv ~>> Map(String, String) :
   `pm = local Map(String, String) emptyMap;
@@ -48,17 +60,29 @@
   pm.get
 };
 
-`liveEncodeMountedFrame = { LiveSession`sess ~>> String :
+`liveEncodeMountedFrameWithEffects = { LiveSession`sess * List(LiveEffect)`effects ~>> String :
   `frame = jObjPairs([
     ("type", JsonVal.jStr("mounted")),
     ("seq", JsonVal.jInt(sess.seq)),
     ("html", JsonVal.jStr(liveRenderPage(sess))),
-    ("body", JsonVal.jStr(vdomRenderHtml(sess.tree)))
+    ("body", JsonVal.jStr(vdomRenderHtml(sess.tree))),
+    ("effects", liveEffectsToJsonArr(effects))
   ]);
   jsonEncode(frame)
 };
 
-# Process one newline-delimited JSON request line, returning `(continue, nextSession, responseJson)`.
+`liveEncodeMountedFrame = { LiveSession`sess ~>> String :
+  liveEncodeMountedFrameWithEffects(sess, [])
+};
+
+# Validate raw Untrusted port frame line (clears Untrusted taint via `validate*` prefix!)
+`validatePortLine = { Untrusted`raw ~>> Outcome :
+  `s = strTrim(raw.raw);
+  ({ : s.length > 1048576; Outcome.err(ParseFault.tooLong("port frame exceeds 1 MiB")) } ~
+   { : Outcome.ok(s) })(unit)
+};
+
+# Pure single-frame handler: `(continue, nextSession, responseJson)`.
 `liveHandlePortLine = { LiveSession`sess * LiveApp`app * String`rawLine ~>> (Bool * LiveSession * String) :
   `trimmed = strTrim(rawLine);
   ({ : trimmed.length = 0; (Bool.true, sess, "") } ~
@@ -73,54 +97,141 @@
         `cmd = ({ : op.length > 0; op } ~ { : typ })(unit);
         ({ : cmd = "quit"; (Bool.false, sess, "{\"type\":\"bye\"}") } ~
          { : cmd = "ping"; (Bool.true, sess, "{\"type\":\"pong\"}") } ~
+         { : cmd = "render";
+           (Bool.true, sess, liveEncodeMountedFrameWithEffects(sess, []))
+         } ~
          { : cmd = "mount";
-           `ps = extractStringParams(jGet(jv, "params"));
-           `ns = liveMount(app, ps);
-           (Bool.true, ns, liveEncodeMountedFrame(ns))
+           `untrustedPs = extractStringParams(jGet(jv, "params"));
+           `trustedSess = extractStringParams(jGet(jv, "session"));
+           `merged = liveMergeMountParams(untrustedPs, trustedSess);
+           (`ns, `mountFxs) = liveMountFull(app, merged);
+           (Bool.true, ns, liveEncodeMountedFrameWithEffects(ns, mountFxs))
          } ~
          { : cmd = "event";
            `evName = jAsStr(jGet(jv, "name"), "");
            ({ : evName.length = 0;
               (Bool.true, sess, "{\"type\":\"error\",\"msg\":\"missing event name\"}")
             } ~
+            { : startsWith(evName, "__") = Bool.true;
+              (Bool.true, sess, "{\"type\":\"error\",\"msg\":\"reserved internal event name\"}")
+            } ~
             { :
-              `ps = extractStringParams(jGet(jv, "params"));
+              `ps = liveStripReservedParams(extractStringParams(jGet(jv, "params")));
               `res = liveStep(sess, liveEvent(evName, ps));
               (Bool.true, res.session, liveEncodePatchFrame(res))
             })(unit)
          } ~
          { : cmd = "info";
-           `topic = jAsStr(jGet(jv, "topic"), "");
-           `ev = jAsStr(jGet(jv, "event"), "");
-           `payload = jAsStr(jGet(jv, "payload"), "");
-           `ps = emptyMap.put("topic", topic).put("event", ev).put("payload", payload);
-           `res = liveStep(sess, liveEvent("__pubsub:" + topic + ":" + ev, ps));
-           (Bool.true, res.session, liveEncodePatchFrame(res))
+           `kind = jAsStr(jGet(jv, "kind"), "");
+           ({ : kind = "timer";
+              `ev = jAsStr(jGet(jv, "event"), "");
+              `ps = extractStringParams(jGet(jv, "params"));
+              `res = liveStep(sess, liveServerEvent("__timer:" + ev, ps));
+              (Bool.true, res.session, liveEncodePatchFrame(res))
+            } ~
+            { : kind = "db_reply";
+              `reqId = jAsStr(jGet(jv, "reqId"), "");
+              `ps = emptyMap.put("reqId", reqId).put("json", trimmed);
+              `res = liveStep(sess, liveServerEvent("__db_reply:" + reqId, ps));
+              (Bool.true, res.session, liveEncodePatchFrame(res))
+            } ~
+            { :
+              `topic = jAsStr(jGet(jv, "topic"), "");
+              `ev = jAsStr(jGet(jv, "event"), "");
+              `payload = jAsStr(jGet(jv, "payload"), "");
+              `ps = emptyMap.put("topic", topic).put("event", ev).put("payload", payload);
+              `res = liveStep(sess, liveServerEvent("__pubsub:" + topic + ":" + ev, ps));
+              (Bool.true, res.session, liveEncodePatchFrame(res))
+            })(unit)
          } ~
          { : (Bool.true, sess, "{\"type\":\"error\",\"msg\":\"unknown op\"}") })(unit)
       })(unit)
    })(unit)
 };
 
-# Main stdio OTP-Port loop for a compiled native Wombat4 LiveView worker
-`liveServeStdio = { LiveApp`app ~>> Unit :
+# Fuel-bounded `%^secure` OTP Port server step (mechanically verified `~>>` descent!)
+`liveServePortFuel = { Nat`fuel * LiveSession`sess * LiveApp`app * PortCap`port ~>>[' needs(port) ] Outcome :
+  ({ : fuel = 0; Outcome.ok(sess) } ~
+   { :
+     portReadUntrusted(port) | (
+       { : $ = Outcome.err `fe; Outcome.ok(sess) } ~
+       { : $ = Outcome.ok `rawLine;
+         validatePortLine(rawLine) | (
+           { : $ = Outcome.err _;
+             portWriteLine(port, "{\"type\":\"error\",\"msg\":\"frame too large\"}");
+             liveServePortFuel(fuel - 1, sess, app, port)
+           } ~
+           { : $ = Outcome.ok `cleanLine;
+             (`keepGoing, `nextSess, `resp) = liveHandlePortLine(sess, app, cleanLine);
+             ({ : resp.length > 0; portWriteLine(port, resp) } ~ { : Outcome.ok(unit) })(unit);
+             ({ : keepGoing = Bool.false; Outcome.ok(nextSess) } ~
+              { : liveServePortFuel(fuel - 1, nextSess, app, port) })(unit)
+           }
+         )
+       }
+     )
+   })(unit)
+};
+
+# Deterministic `%^secure` bounded port runner (ideal for `simPortCap` unit tests!)
+`liveServePortBounded = { Nat`maxFrames * LiveApp`app * PortCap`port ~>>[' needs(port) ] Outcome :
+  `initSess = liveMount(app, emptyMap);
+  liveServePortFuel(maxFrames, initSess, app, port)
+};
+
+# Production `%^secure` OTP Port server loop (`needs(port)`, zero ambient `io.wh`!)
+`liveServePort = { LiveApp`app * PortCap`port ~>>[' needs(port) ] Unit :
   `sessRef = local(LiveSession, liveMount(app, emptyMap));
   `running = local(Bool, Bool.true);
   `loop = { :
     ({ : running.get = Bool.false; unit } ~
      { :
-       `line = readStdinLine(unit);
-       ({ : line.length = 0; running := Bool.false } ~
-        { :
-          (`keepGoing, `nextSess, `resp) = liveHandlePortLine(sessRef.get, app, line);
-          sessRef := nextSess;
-          ({ : resp.length > 0; writeStdout(resp + "\n") } ~ { : unit })(unit);
-          ({ : keepGoing = Bool.false; running := Bool.false } ~ { : loop() })(unit)
-        })(unit)
+       portReadUntrusted(port) | (
+         { : $ = Outcome.err _; running := Bool.false; unit } ~
+         { : $ = Outcome.ok `rawLine;
+           validatePortLine(rawLine) | (
+             { : $ = Outcome.err _;
+               portWriteLine(port, "{\"type\":\"error\",\"msg\":\"frame too large\"}");
+               loop()
+             } ~
+             { : $ = Outcome.ok `cleanLine;
+               (`keepGoing, `nextSess, `resp) = liveHandlePortLine(sessRef.get, app, cleanLine);
+               sessRef := nextSess;
+               ({ : resp.length > 0; portWriteLine(port, resp) } ~ { : Outcome.ok(unit) })(unit);
+               ({ : keepGoing = Bool.false; running := Bool.false; unit } ~ { : loop() })(unit)
+             }
+           )
+         }
+       )
      })(unit)
   };
   loop();
   unit
+};
+
+# Helper producing a clean Emscripten WASM / C host bridge record for any pure `LiveApp`!
+`WasmLiveHost = < :
+  `mountJson : Any;
+  `stepJson : Any;
+  `renderBody : Any;
+>;
+
+`makeWasmLiveHost = { LiveApp`app =>> WasmLiveHost :
+  @<WasmLiveHost :
+    mountJson = { String`paramsJson ~>> (LiveSession * String) :
+      (`ok, `jv) = jsonParse(paramsJson);
+      `ps = ({ : ok = Bool.true; liveStripReservedParams(extractStringParams(jv)) } ~ { : emptyMap })(unit);
+      (`sess, `fxs) = liveMountFull(app, ps);
+      (sess, liveEncodeMountedFrameWithEffects(sess, fxs))
+    };
+    stepJson = { LiveSession`sess * String`lineJson ~>> (LiveSession * String) :
+      (_, `nextSess, `resp) = liveHandlePortLine(sess, app, lineJson);
+      (nextSess, resp)
+    };
+    renderBody = { LiveSession`sess ~>> String :
+      vdomRenderHtml(sess.tree)
+    };
+  >
 };
 
 %^export all

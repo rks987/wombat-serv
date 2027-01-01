@@ -1,0 +1,17 @@
+%/include serv/core.wh
+%/include serv/transport.wh
+
+# wlib/serv/secure.wh -- %^secure Umbrella for BEAM/OTP LiveView Workers & WASM Hosts
+#
+# Includes pure `serv/core.wh` plus capability-scoped `PortCap` transport (`serv/transport.wh`).
+# Zero ambient `wombat.std.io`, zero `static` globals, zero `runCmd`.
+#
+# Usage in `%^secure` workers:
+#   %/include serv/secure.wh
+#   %^secure
+#   ...
+#   liveServePort(MyApp, capPort(rootCapFromOs(unit)))
+
+%^package wombat.serv.secure
+
+%^export all

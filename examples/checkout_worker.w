@@ -1,11 +1,17 @@
-%/include serv.wh
-# examples/checkout_worker.w -- Live BEAM/OTP Port Worker for Verified Checkout LiveView
+%/include serv/secure.wh
+%^secure
+# examples/checkout_worker.w -- %^secure Zero-Authority BEAM/OTP Port Worker (Verified Checkout)
 #
 # Compile & serve with BEAM/OTP:
 #   make serve-checkout   (opens http://localhost:4000)
 #
-# Features TLA+-verified state transitions (examples/live_tla.w), double-click
-# charge protection, and BEAM-scheduled async payment settlement (`fxSchedule`).
+# Security & Verification guarantees:
+#   - Verified under `%^secure` + `examples/checkout_laws/` (`Unchanged%`, `Refines%`, `PolicyCap`).
+#   - Initial auth checks ONLY trusted BEAM HMAC session claims (`liveHasSessionClaim(params, "user")`),
+#     never untrusted browser URL query parameters (`/?user=admin` is ignored!).
+#   - Payment settlement (`onTimer("payment_ok", ...)`) accepts ONLY trusted `.server` timer events —
+#     a browser WebSocket client CANNOT spoof `{"name":"payment_ok"}` to bypass payment!
+#   - Double-click guard (`submissions = 0`) guarantees `submissions <= 1`.
 
 `CheckoutState = < :
   `phase : String;
@@ -16,7 +22,7 @@
 >;
 
 `checkoutMount = { Map(String, String)`params =>> CheckoutState :
-  `authed = ({ : params.has("user") = Bool.true; Bool.true } ~ { : Bool.false })(unit);
+  `authed = liveHasSessionClaim(params, "user");
   @<CheckoutState :
     phase = "cart";
     loggedIn = authed;
@@ -26,7 +32,7 @@
   >
 };
 
-`onAddItem = onEvent("add_item", { CheckoutState`s * LiveEvent _ =>> (CheckoutState * List(LiveEffect)) :
+`onAddItem = onClientEvent("add_item", { CheckoutState`s * LiveEvent _ =>> (CheckoutState * List(LiveEffect)) :
   ({ : s.phase = "cart";
      (@<CheckoutState :
        phase = s.phase; loggedIn = s.loggedIn; items = s.items + 1;
@@ -35,14 +41,14 @@
    } ~ { : (s, []) })(unit)
 });
 
-`onLogin = onEvent("login", { CheckoutState`s * LiveEvent _ =>> (CheckoutState * List(LiveEffect)) :
+`onLogin = onClientEvent("login", { CheckoutState`s * LiveEvent _ =>> (CheckoutState * List(LiveEffect)) :
   (@<CheckoutState :
     phase = s.phase; loggedIn = Bool.true; items = s.items;
     submissions = s.submissions; orderId = s.orderId;
   >, [])
 });
 
-`onReview = onEvent("review", { CheckoutState`s * LiveEvent _ =>> (CheckoutState * List(LiveEffect)) :
+`onReview = onClientEvent("review", { CheckoutState`s * LiveEvent _ =>> (CheckoutState * List(LiveEffect)) :
   ({ : s.phase = "cart"; s.loggedIn = Bool.true; s.items > 0;
      (@<CheckoutState :
        phase = "review"; loggedIn = s.loggedIn; items = s.items;
@@ -51,7 +57,7 @@
    } ~ { : (s, []) })(unit)
 });
 
-`onSubmitOrder = onEvent("submit", { CheckoutState`s * LiveEvent _ =>> (CheckoutState * List(LiveEffect)) :
+`onSubmitOrder = onClientEvent("submit", { CheckoutState`s * LiveEvent _ =>> (CheckoutState * List(LiveEffect)) :
   ({ : s.phase = "review"; s.loggedIn = Bool.true; s.submissions = 0;
      `nxt = @<CheckoutState :
        phase = "submitting"; loggedIn = s.loggedIn; items = s.items;
@@ -65,7 +71,8 @@
    } ~ { : (s, []) })(unit)
 });
 
-`onPaymentOk = onEvent("payment_ok", { CheckoutState`s * LiveEvent`ev =>> (CheckoutState * List(LiveEffect)) :
+# Trusted server-only timer event (`ev.source = .server`); browser clients cannot forge this!
+`onPaymentOk = onTimer("payment_ok", { CheckoutState`s * LiveEvent`ev =>> (CheckoutState * List(LiveEffect)) :
   ({ : s.phase = "submitting";
      `oid = liveParam(ev, "order_id", "ord-wombat-001");
      `nxt = @<CheckoutState :
@@ -76,7 +83,7 @@
    } ~ { : (s, []) })(unit)
 });
 
-`onReset = onEvent("reset", { CheckoutState _ * LiveEvent _ =>> (CheckoutState * List(LiveEffect)) :
+`onReset = onClientEvent("reset", { CheckoutState _ * LiveEvent _ =>> (CheckoutState * List(LiveEffect)) :
   (@<CheckoutState :
     phase = "cart"; loggedIn = Bool.false; items = 0;
     submissions = 0; orderId = "";
@@ -131,4 +138,9 @@
   render = checkoutRender;
 >;
 
-liveServeStdio(CheckoutWorkerApp)
+`runCheckoutWorker = { RootCap`root ~>>[' needs(PortCap) ] Unit :
+  liveServePort(CheckoutWorkerApp, capPort(root))
+};
+
+runCheckoutWorker(rootCapFromOs(unit));
+unit

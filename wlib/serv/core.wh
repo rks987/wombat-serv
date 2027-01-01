@@ -1,0 +1,20 @@
+%/include wombat.wh
+%/include std/json.wh
+%/include std/fp.wh
+%/include std/optics.wh
+%/include std/cap.wh
+%/include std/sec.wh
+%/include serv/vdom.wh
+%/include serv/diff.wh
+%/include serv/pg_schema.wh
+%/include serv/live.wh
+
+# wlib/serv/core.wh -- Pure, %^secure-Clean LiveView & PostgreSQL Schema Core
+#
+# Zero `wombat.std.io`, zero `static` globals, zero external `needs(...)`:
+#   - Passes `wombat_c -I wlib check --secure` and `PolicyCap(io(∅), noStatic, noEvil, noExtern)`.
+#   - Ideal for `%^secure` domain modules, `LAWS.wh` contracts, and Emscripten WASM targets.
+
+%^package wombat.serv.core
+
+%^export all

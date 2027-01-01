@@ -208,7 +208,7 @@
   listConcat(pre, post)
 };
 
-`vdomUpdateAt = { VNode`root * List(Nat)`path * Nat`depth * (VNode ~>> VNode)`fn ~>> VNode :
+`vdomUpdateAt = { VNode`root * List(Nat)`path * Nat`depth * (VNode =>> VNode)`fn ~>> VNode :
   ({ : depth >= path.length; fn(root) } ~
    { :
      root | (
@@ -226,13 +226,13 @@
 `vdomApplyOne = { VNode`root * VPatch`patch ~>> VNode :
   patch | (
     { : $ = VPatch.pReplace `d;
-      vdomUpdateAt(root, d.path, 0, { VNode _ ~>> VNode : d.node })
+      vdomUpdateAt(root, d.path, 0, { VNode _ =>> VNode : d.node })
     } ~
     { : $ = VPatch.pSetText `d;
-      vdomUpdateAt(root, d.path, 0, { VNode _ ~>> VNode : VNode.vText(d.text) })
+      vdomUpdateAt(root, d.path, 0, { VNode _ =>> VNode : VNode.vText(d.text) })
     } ~
     { : $ = VPatch.pSetAttr `d;
-      vdomUpdateAt(root, d.path, 0, { VNode`n ~>> VNode :
+      vdomUpdateAt(root, d.path, 0, { VNode`n =>> VNode :
         n | (
           { : $ = VNode.vElem `el;
             VNode.vElem(@<VElemData : tag = el.tag; key = el.key; attrs = vattrsSet(el.attrs, d.name, d.val); children = el.children;>)
@@ -241,7 +241,7 @@
       })
     } ~
     { : $ = VPatch.pRemoveAttr `d;
-      vdomUpdateAt(root, d.path, 0, { VNode`n ~>> VNode :
+      vdomUpdateAt(root, d.path, 0, { VNode`n =>> VNode :
         n | (
           { : $ = VNode.vElem `el;
             VNode.vElem(@<VElemData : tag = el.tag; key = el.key; attrs = vattrsRemove(el.attrs, d.name); children = el.children;>)
@@ -250,7 +250,7 @@
       })
     } ~
     { : $ = VPatch.pInsertChild `d;
-      vdomUpdateAt(root, d.path, 0, { VNode`n ~>> VNode :
+      vdomUpdateAt(root, d.path, 0, { VNode`n =>> VNode :
         n | (
           { : $ = VNode.vElem `el;
             VNode.vElem(@<VElemData : tag = el.tag; key = el.key; attrs = el.attrs; children = listInsertAt(el.children, d.idx, d.node);>)
@@ -259,7 +259,7 @@
       })
     } ~
     { : $ = VPatch.pRemoveChild `d;
-      vdomUpdateAt(root, d.path, 0, { VNode`n ~>> VNode :
+      vdomUpdateAt(root, d.path, 0, { VNode`n =>> VNode :
         n | (
           { : $ = VNode.vElem `el;
             VNode.vElem(@<VElemData : tag = el.tag; key = el.key; attrs = el.attrs; children = listRemoveAt(el.children, d.idx);>)

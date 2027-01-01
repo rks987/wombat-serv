@@ -1,13 +1,16 @@
-%/include serv.wh
-# examples/todos_pg_worker.w -- Real-Time PostgreSQL + BEAM/OTP + Wombat4 LiveView Todo App
+%/include serv/secure.wh
+%^secure
+# examples/todos_pg_worker.w -- %^secure Zero-Authority PostgreSQL + BEAM/OTP + Wombat4 LiveView
 #
-# Full stack in action:
-#   - Typed `PgTable` schema generates `CREATE TABLE IF NOT EXISTS todos (...)`
-#   - `mount` hydrates state from PostgreSQL 18 via `ActionStream(PgRow)` (`pgStream`)
-#   - User events emit declarative `fxPgExec` (parameterized `$1`) + `fxPgNotify`
-#   - BEAM `WombatLive.PgWorker` executes SQL inside Postgres; `WombatLive.PgListener`
-#     streams `LISTEN/NOTIFY` back to ALL connected browser tabs in real time (even
-#     for rows inserted directly via `psql`!).
+# Full `%^secure` multi-boundary architecture:
+#   - ZERO `runCmd`, ZERO `/tmp` files, ZERO `wombat.std.io`, ZERO `static` globals!
+#   - Worker holds ONLY `PortCap` (cannot touch filesystem, network, or DB credentials).
+#   - `mount` emits declarative `fxPgTx("init_todos", [DDL, SELECT])`; BEAM's persistent
+#     `WombatLive.PgWorker` executes it inside Postgres and returns `db_reply` (hydrating both
+#     SSR `GET /` and live WebSocket mounts with zero fork/exec overhead!).
+#   - Browser inputs (`title`, `id`) are wrapped as `Untrusted` and sanitized via
+#     `validateSqlParam` / `validatePosNat` before emitting parameterized `$1` SQL effects.
+#   - PostgreSQL `LISTEN/NOTIFY` updates arrive on the trusted server-only `onPubSub` channel.
 #
 # Run live in browser:
 #   make serve-todos-pg
@@ -18,6 +21,9 @@
   pgColBool("done", Bool.false)
 ]);
 
+`TODOS_CHANNEL = @<SafeIdent : text = "wombat_todos";>;
+`TODOS_SELECT_SQL = "SELECT id, title, done FROM todos ORDER BY id ASC";
+
 `TodoItem = < :
   `id : Int;
   `title : String;
@@ -25,93 +31,117 @@
 >;
 
 `TodoPgState = < :
-  `pgBin : String;
-  `pgDsn : String;
   `items : List(TodoItem);
   `status : String;
 >;
 
-`loadTodos = { String`bin * String`dsn ~>> List(TodoItem) :
-  ({ : dsn.length = 0; [] } ~
-   { :
-     `conn = pgConn(bin, dsn);
-     ({ : pgExec(conn, pgSql(pgCreateTableSql(TODOS_TABLE))) } ~ { : unit })(unit);
-     `out = local List(TodoItem) [];
-     for `row in pgStream(conn, pgSql("SELECT id, title, done FROM todos ORDER BY id ASC")) do
-       `it = @<TodoItem :
-         id = pgRowIntOr(row, "id", 0);
-         title = pgRowStrOr(row, "title", "");
-         done = ({ : pgRowBool(row, "done") } ~ { : Bool.false })(unit);
-       >;
-       out := listAppend(out.get, it)
-     od;
-     out.get
-   })(unit)
+`rowsToTodos = { List(PgRow)`rows ~>> List(TodoItem) :
+  `out = local List(TodoItem) [];
+  for `row in rows do
+    `it = @<TodoItem :
+      id = pgRowIntOr(row, "id", 0);
+      title = pgRowStrOr(row, "title", "");
+      done = pgRowBoolOr(row, "done", Bool.false);
+    >;
+    out := listAppend(out.get, it)
+  od;
+  out.get
 };
 
-`todosMount = { Map(String, String)`params ~>> TodoPgState :
-  `bin = params.getOr("pg_bin", "build/wombat_pg");
-  `dsn = params.getOr("pg_dsn", "");
-  `rows = loadTodos(bin, dsn);
-  @<TodoPgState :
-    pgBin = bin;
-    pgDsn = dsn;
-    items = rows;
-    status = "Connected to PostgreSQL + BEAM/OTP";
-  >
+`todosMount = { Map(String, String) _ =>> LiveMountResult :
+  `st = @<TodoPgState :
+    items = [];
+    status = "Connected (%^secure PostgreSQL + BEAM/OTP)";
+  >;
+  `initTx = fxPgTx("init_todos", [
+    pgSql(pgCreateTableSql(TODOS_TABLE)),
+    pgSql(TODOS_SELECT_SQL)
+  ]);
+  liveMounted(st, [initTx])
 };
 
-`onAddTodo = onEvent("add", { TodoPgState`s * LiveEvent`ev =>> (TodoPgState * List(LiveEffect)) :
-  `title = strTrim(liveParam(ev, "title", ""));
-  ({ : title.length = 0; (s, []) } ~
-   { :
-     `nxt = @<TodoPgState :
-       pgBin = s.pgBin; pgDsn = s.pgDsn; items = s.items; status = "Saving to PostgreSQL...";
-     >;
-     `fxs = [
-       fxPgExec("INSERT INTO todos (title) VALUES ($1)", [title]),
-       fxPgNotify("wombat_todos", "added")
-     ];
-     (nxt, fxs)
-   })(unit)
+`onInitTodos = onDbReply("init_todos", { TodoPgState`s * LiveEvent`ev =>> (TodoPgState * List(LiveEffect)) :
+  liveDecodeDbReply(ev) | (
+    { : $ = Outcome.err _;
+      (@<TodoPgState : items = s.items; status = "PostgreSQL init error (fail-closed)";>, [])
+    } ~
+    { : $ = Outcome.ok `resList;
+      `rows = ({ : resList.length >= 2; resList.at(1).rows } ~ { : [] })(unit);
+      (@<TodoPgState : items = rowsToTodos(rows); status = "Connected (%^secure PostgreSQL + BEAM/OTP)";>, [])
+    }
+  )
 });
 
-`onToggleTodo = onEvent("toggle", { TodoPgState`s * LiveEvent`ev =>> (TodoPgState * List(LiveEffect)) :
-  `idStr = liveParam(ev, "id", "");
-  ({ : idStr.length = 0; (s, []) } ~
-   { :
-     `fxs = [
-       fxPgExec("UPDATE todos SET done = NOT done WHERE id = $1", [idStr]),
-       fxPgNotify("wombat_todos", "toggled")
-     ];
-     (s, fxs)
-   })(unit)
+`onReloadTodos = onDbReply("reload_todos", { TodoPgState`s * LiveEvent`ev =>> (TodoPgState * List(LiveEffect)) :
+  liveDecodeDbReply(ev) | (
+    { : $ = Outcome.err _;
+      (@<TodoPgState : items = s.items; status = "PostgreSQL reload error (fail-closed)";>, [])
+    } ~
+    { : $ = Outcome.ok `pgRes;
+      (@<TodoPgState : items = rowsToTodos(pgRes.rows); status = s.status;>, [])
+    }
+  )
 });
 
-`onDeleteTodo = onEvent("delete", { TodoPgState`s * LiveEvent`ev =>> (TodoPgState * List(LiveEffect)) :
-  `idStr = liveParam(ev, "id", "");
-  ({ : idStr.length = 0; (s, []) } ~
-   { :
-     `fxs = [
-       fxPgExec("DELETE FROM todos WHERE id = $1", [idStr]),
-       fxPgNotify("wombat_todos", "deleted")
-     ];
-     (s, fxs)
-   })(unit)
+`onAddTodo = onClientEvent("add", { TodoPgState`s * LiveEvent`ev =>> (TodoPgState * List(LiveEffect)) :
+  validateSqlParam(liveParamUntrusted(ev, "title", ""), 200) | (
+    { : $ = Outcome.err _;
+      (@<TodoPgState : items = s.items; status = "Invalid todo title rejected";>, [])
+    } ~
+    { : $ = Outcome.ok `sp;
+      `clean = strTrim(sp.value);
+      ({ : clean.length = 0; (s, []) } ~
+       { :
+         `safeParam = @<SqlParam : value = clean;>;
+         `nxt = @<TodoPgState : items = s.items; status = "Saving to PostgreSQL...";>;
+         `fxs = [
+           fxPgExecSafe("INSERT INTO todos (title) VALUES ($1)", [safeParam]),
+           fxPgNotifySafe(TODOS_CHANNEL, "added")
+         ];
+         (nxt, fxs)
+       })(unit)
+    }
+  )
 });
 
-`onPgNotify = onEvent("__pubsub:wombat_todos:notify", { TodoPgState`s * LiveEvent`ev ~>> (TodoPgState * List(LiveEffect)) :
-  `rows = loadTodos(s.pgBin, s.pgDsn);
+`onToggleTodo = onClientEvent("toggle", { TodoPgState`s * LiveEvent`ev =>> (TodoPgState * List(LiveEffect)) :
+  validatePosNat(liveParamUntrusted(ev, "id", ""), 1000000000) | (
+    { : $ = Outcome.err _; (s, []) } ~
+    { : $ = Outcome.ok `idNum;
+      `fxs = [
+        fxPgExec("UPDATE todos SET done = NOT done WHERE id = $1", [toString(idNum)]),
+        fxPgNotifySafe(TODOS_CHANNEL, "toggled")
+      ];
+      (s, fxs)
+    }
+  )
+});
+
+`onDeleteTodo = onClientEvent("delete", { TodoPgState`s * LiveEvent`ev =>> (TodoPgState * List(LiveEffect)) :
+  validatePosNat(liveParamUntrusted(ev, "id", ""), 1000000000) | (
+    { : $ = Outcome.err _; (s, []) } ~
+    { : $ = Outcome.ok `idNum;
+      `fxs = [
+        fxPgExec("DELETE FROM todos WHERE id = $1", [toString(idNum)]),
+        fxPgNotifySafe(TODOS_CHANNEL, "deleted")
+      ];
+      (s, fxs)
+    }
+  )
+});
+
+# Server-only PostgreSQL LISTEN/NOTIFY PubSub -> zero-fork persistent BEAM `fxPgQuery` reload!
+`onPgNotify = onPubSub("wombat_todos", "notify", { TodoPgState`s * LiveEvent`ev =>> (TodoPgState * List(LiveEffect)) :
   `pl = liveParam(ev, "payload", "changed");
-  (@<TodoPgState :
-    pgBin = s.pgBin;
-    pgDsn = s.pgDsn;
-    items = rows;
+  `nxt = @<TodoPgState :
+    items = s.items;
     status = "Synced via PostgreSQL NOTIFY (" + pl + ")";
-  >, [])
+  >;
+  (nxt, [fxPgQuery("reload_todos", TODOS_SELECT_SQL, [])])
 });
 
-`todosHandle = (onAddTodo + onToggleTodo + onDeleteTodo + onPgNotify) ~ liveNoOp;
+`todosHandle =
+  (onInitTodos + onReloadTodos + onAddTodo + onToggleTodo + onDeleteTodo + onPgNotify) ~ liveNoOp;
 
 `todosRender = { TodoPgState`s ~>> VNode :
   `lis = local List(Any) [];
@@ -146,4 +176,9 @@
   render = todosRender;
 >;
 
-liveServeStdio(TodosPgApp)
+`runTodosWorker = { RootCap`root ~>>[' needs(PortCap) ] Unit :
+  liveServePort(TodosPgApp, capPort(root))
+};
+
+runTodosWorker(rootCapFromOs(unit));
+unit

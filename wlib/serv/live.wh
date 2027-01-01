@@ -1,19 +1,21 @@
-# wlib/serv/live.wh -- Transport-Independent Pure LiveView Runtime for Wombat4
+# wlib/serv/live.wh -- Transport-Independent Pure LiveView Runtime for Wombat4 (`%^secure` clean)
 #
-# Architecture (Wombat4 + BEAM/OTP + PostgreSQL):
+# Architecture (Wombat4 + BEAM/OTP + PostgreSQL / Emscripten WASM):
 #   - Every LiveView is a pure state machine:
-#       mount       : Map(String, String) -> State
+#       mount       : Map(String, String) -> State | LiveMountResult
 #       handleEvent : (State * LiveEvent) -> (State * List(LiveEffect))
 #       render      : State -> VNode
-#   - Event handlers compose idiomatically via Wombat4's commutative combine (`+`)
-#     for disjoint events and ordered fallback (`~`) for catch-all handlers.
-#   - Side effects (Postgres SQL, BEAM PubSub broadcasts, timers, redirects) are
-#     returned as declarative `LiveEffect` values so the LiveView core stays 100%
-#     pure, deterministic, replayable, and directly verifiable via `TlaSpec` +
-#     `wombat_c check-tla`.
-#   - Wire protocol (`liveStepJson`) consumes JSON event frames and emits minimal
-#     JSON patch frames for `client/wombat_live.js` over any transport (BEAM/Bandit
-#     WebSocket supervisor, OTP Port/C-Node, or local dev server).
+#   - Strict trust-boundary separation:
+#       * `LiveEvent.source` distinguishes `.client` (untrusted browser WS) from
+#         `.server` (trusted BEAM PubSub, timers, Postgres NOTIFY, `db_reply`).
+#       * `onClientEvent` / `onServerEvent` / `onPubSub` / `onTimer` / `onDbReply`
+#         prevent browser clients from spoofing internal server events.
+#       * `liveParamUntrusted` / `liveQueryUntrusted` return `Untrusted` (tainted by
+#         `compiler_w/secure.wh`) until validated via `validate*`.
+#       * `liveMergeMountParams` strips reserved `"__*"` keys from untrusted URL queries
+#         and places BEAM-verified session claims under `"__session:*"`.
+#   - Side effects (Postgres queries/tx/exec/notify, BEAM PubSub, timers, safe redirects)
+#     are declarative `LiveEffect` values so workers stay 100% pure & zero-authority.
 
 %^package wombat.serv.live
 
@@ -21,27 +23,86 @@
 %^import wombat.std.list
 %^import wombat.std.map
 %^import wombat.std.json
+%^import wombat.std.cap
+%^import wombat.std.sec
 %^import wombat.serv.vdom
 %^import wombat.serv.diff
+%^import wombat.serv.pg_schema
 
-# --- Events & Declarative Effects ---
+# --- Events, Trust-Boundary Helpers & Declarative Effects ---
 
 `LiveEvent = < :
   `name : String;
   `params : Map(String, String);
+  `source : Atom;
 >;
 
 `liveEvent = { String`name * Map(String, String)`params =>> LiveEvent :
-  @<LiveEvent : name = name; params = params;>
+  @<LiveEvent : name = name; params = params; source = .client;>
 };
 
 `liveClick = { String`name =>> LiveEvent :
-  @<LiveEvent : name = name; params = emptyMap;>
+  @<LiveEvent : name = name; params = emptyMap; source = .client;>
+};
+
+`liveServerEvent = { String`name * Map(String, String)`params =>> LiveEvent :
+  @<LiveEvent : name = name; params = params; source = .server;>
+};
+
+`liveIsServerEvent = { LiveEvent`ev =>> Bool :
+  ({ : ev.source = .server; Bool.true } ~ { : Bool.false })(unit)
+};
+
+`liveIsClientEvent = { LiveEvent`ev =>> Bool :
+  ({ : ev.source = .client; Bool.true } ~ { : Bool.false })(unit)
 };
 
 `liveParam = { LiveEvent`ev * String`key * String`def =>> String :
   ev.params.getOr(key, def)
 };
+
+# Taint-tracked untrusted parameter accessors (return `Untrusted` for `compiler_w/secure.wh`)
+`liveParamUntrusted = { LiveEvent`ev * String`key * String`def =>> Untrusted :
+  untrustedWrap(ev.params.getOr(key, def))
+};
+
+`liveQueryUntrusted = { Map(String, String)`params * String`key * String`def =>> Untrusted :
+  untrustedWrap(params.getOr(key, def))
+};
+
+# Trusted BEAM-verified session claim accessors (browser query strings can never set `"__session:*"`)
+`liveSessionClaim = { Map(String, String)`params * String`key * String`def =>> String :
+  params.getOr("__session:" + key, def)
+};
+
+`liveHasSessionClaim = { Map(String, String)`params * String`key =>> Bool :
+  params.has("__session:" + key)
+};
+
+`liveStripReservedParams = { Map(String, String)`raw ~>> Map(String, String) :
+  `out = local Map(String, String) emptyMap;
+  for `k in raw.keys do
+    ({ : startsWith(k, "__") = Bool.true; unit } ~
+     { : out := out.get.put(k, raw.get(k)) })(unit)
+  od;
+  out.get
+};
+
+`liveMergeMountParams = { Map(String, String)`untrustedQuery * Map(String, String)`trustedSession ~>> Map(String, String) :
+  `clean = local(Map(String, String), liveStripReservedParams(untrustedQuery));
+  for `sk in trustedSession.keys do
+    clean := clean.get.put("__session:" + sk, trustedSession.get(sk))
+  od;
+  clean.get
+};
+
+# Decode a trusted `db_reply` server event into `Outcome(PgResult | List(PgResult), PgFault)`
+`liveDecodeDbReply = { LiveEvent`ev ~>> Outcome :
+  ({ : ev.source ≠ .server; Outcome.err(PgFault.decodeErr("db_reply rejected from non-server source")) } ~
+   { : pgDecodeReplyJson(ev.params.getOr("json", "")) })(unit)
+};
+
+# --- Declarative Effects (`LiveEffect`) ---
 
 `LiveBroadcast = < :
   `topic : String;
@@ -59,6 +120,17 @@
   `args : List(String);
 >;
 
+`LivePgQuery = < :
+  `reqId : String;
+  `sql : String;
+  `args : List(String);
+>;
+
+`LivePgTx = < :
+  `reqId : String;
+  `stmts : List(PgStmt);
+>;
+
 `LiveCustomFx = < :
   `kind : String;
   `payload : String;
@@ -70,6 +142,8 @@
   .fxPushRedirect -> String,
   .fxSchedule -> LiveTimer,
   .fxSqlCmd -> LiveSqlCmd,
+  .fxPgQuery -> LivePgQuery,
+  .fxPgTx -> LivePgTx,
   .fxCustom -> LiveCustomFx
 );
 
@@ -81,6 +155,10 @@
   LiveEffect.fxPushRedirect(url)
 };
 
+`fxSafeRedirect = { SafeUrl`u =>> LiveEffect :
+  LiveEffect.fxPushRedirect(u.href)
+};
+
 `fxSchedule = { Nat`delayMs * String`event =>> LiveEffect :
   LiveEffect.fxSchedule(@<LiveTimer : delayMs = delayMs; event = event;>)
 };
@@ -89,18 +167,83 @@
   LiveEffect.fxSqlCmd(@<LiveSqlCmd : name = name; args = args;>)
 };
 
+`fxPgExec = { String`sql * List(String)`params =>> LiveEffect :
+  fxSql(sql, params)
+};
+
+`fxPgExecSafe = { String`sql * List(SqlParam)`params ~>> LiveEffect :
+  `raws = local List(String) [];
+  for `p in params do
+    raws := listAppend(raws.get, p.value)
+  od;
+  fxSql(sql, raws.get)
+};
+
+`fxPgQuery = { String`reqId * String`sql * List(String)`params =>> LiveEffect :
+  LiveEffect.fxPgQuery(@<LivePgQuery : reqId = reqId; sql = sql; args = params;>)
+};
+
+`fxPgTx = { String`reqId * List(PgStmt)`stmts =>> LiveEffect :
+  LiveEffect.fxPgTx(@<LivePgTx : reqId = reqId; stmts = stmts;>)
+};
+
+`fxPgNotify = { String`channel * String`payload =>> LiveEffect :
+  LiveEffect.fxCustom(@<LiveCustomFx : kind = "pg_notify"; payload = channel + ":" + payload;>)
+};
+
+`fxPgNotifySafe = { SafeIdent`channel * String`payload =>> LiveEffect :
+  LiveEffect.fxCustom(@<LiveCustomFx : kind = "pg_notify"; payload = channel.text + ":" + payload;>)
+};
+
 `fxCustom = { String`kind * String`payload =>> LiveEffect :
   LiveEffect.fxCustom(@<LiveCustomFx : kind = kind; payload = payload;>)
 };
 
 # --- Composable Event Handler Helpers (`+` / `~`) ---
 
+`EventDispatchFault = DisjointUnion(.noMatch -> String);
+
+# Backward-compatible matcher; still blocks client spoofing of reserved `"__*"` internal events
 `onEvent = { String`evName * Any`handler =>> Any :
-  { Any`pair => (Any * List(LiveEffect)) :
+  { Any`pair =>[' fails(EventDispatchFault) ] (Any * List(LiveEffect)) :
     (`st, `ev) = pair;
+    ({ : startsWith(evName, "__") = Bool.true; ev.source = .server } ~
+     { : startsWith(evName, "__") = Bool.false; unit })(unit);
     ev.name = evName;
     handler(st, ev)
   }
+};
+
+# Strict browser-originated event matcher (`ev.source = .client`)
+`onClientEvent = { String`evName * Any`handler =>> Any :
+  { Any`pair =>[' fails(EventDispatchFault) ] (Any * List(LiveEffect)) :
+    (`st, `ev) = pair;
+    ev.source = .client;
+    ev.name = evName;
+    handler(st, ev)
+  }
+};
+
+# Strict BEAM/server-originated event matcher (`ev.source = .server`, unforgeable by browser WS!)
+`onServerEvent = { String`evName * Any`handler =>> Any :
+  { Any`pair =>[' fails(EventDispatchFault) ] (Any * List(LiveEffect)) :
+    (`st, `ev) = pair;
+    ev.source = .server;
+    ev.name = evName;
+    handler(st, ev)
+  }
+};
+
+`onPubSub = { String`topic * String`evName * Any`handler =>> Any :
+  onServerEvent("__pubsub:" + topic + ":" + evName, handler)
+};
+
+`onTimer = { String`evName * Any`handler =>> Any :
+  onServerEvent("__timer:" + evName, handler)
+};
+
+`onDbReply = { String`reqId * Any`handler =>> Any :
+  onServerEvent("__db_reply:" + reqId, handler)
 };
 
 `liveNoOp = { Any`pair =>> (Any * List(LiveEffect)) :
@@ -117,6 +260,17 @@
   `render : Any;
 >;
 
+# Optional mount return allowing initial declarative effects (e.g. `fxPgQuery` / `fxPgTx`)
+# so DB-backed LiveViews hydrate cleanly via BEAM with zero worker `runCmd`!
+`LiveMountResult = < :
+  `state : Any;
+  `effects : List(LiveEffect);
+>;
+
+`liveMounted = { Any`st * List(LiveEffect)`fxs =>> LiveMountResult :
+  @<LiveMountResult : state = st; effects = fxs;>
+};
+
 `LiveSession = < :
   `app : LiveApp;
   `state : Any;
@@ -130,14 +284,21 @@
   `effects : List(LiveEffect);
 >;
 
-# --- Core Lifecycle (`liveMount`, `liveStep`, `liveRenderPage`, `liveRunScript`) ---
+# --- Core Lifecycle (`liveMountFull`, `liveMount`, `liveStep`, `liveRenderPage`, `liveRunScript`) ---
 
-`liveMount = { LiveApp`app * Map(String, String)`sessionParams ~>> LiveSession :
+`liveMountFull = { LiveApp`app * Map(String, String)`sessionParams ~>> (LiveSession * List(LiveEffect)) :
   `mountFn = app.mount;
   `renderFn = app.render;
-  `st = mountFn(sessionParams);
+  `raw = mountFn(sessionParams);
+  (`st, `fxs) = ({ : valTag(raw) = "struct:LiveMountResult"; (raw.state, raw.effects) } ~
+                 { : (raw, []) })(unit);
   `tr = renderFn(st);
-  @<LiveSession : app = app; state = st; tree = tr; seq = 0;>
+  (@<LiveSession : app = app; state = st; tree = tr; seq = 0;>, fxs)
+};
+
+`liveMount = { LiveApp`app * Map(String, String)`sessionParams ~>> LiveSession :
+  (`sess, _) = liveMountFull(app, sessionParams);
+  sess
 };
 
 `liveStep = { LiveSession`sess * LiveEvent`ev ~>> LiveStepResult :
@@ -171,7 +332,7 @@
   "</div>\n<script src=\"/wombat_live.js\"></script>\n</body>\n</html>\n"
 };
 
-# Deterministic pure replay of a sequence of client events (for tests & trace checks)
+# Deterministic pure replay of a sequence of events (for tests & trace checks)
 `liveRunScript = { LiveApp`app * Map(String, String)`sessionParams * List(LiveEvent)`events ~>> (LiveSession * List(LiveStepResult)) :
   `cur = local(LiveSession, liveMount(app, sessionParams));
   `steps = local List(LiveStepResult) [];
@@ -191,19 +352,23 @@
    { :
      `evName = jAsStr(jGet(jv, "name"), "");
      ({ : evName.length = 0; (Bool.false, liveClick("")) } ~
+      { : startsWith(evName, "__") = Bool.true; (Bool.false, liveClick("")) } ~
       { :
         `pm = local Map(String, String) emptyMap;
         `pObj = jGet(jv, "params");
         pObj | (
           { : $ = JsonVal.jObj `m;
             for `k in m.keys do
-              `vStr = m.get(k) | (
-                { : $ = JsonVal.jStr `s; s } ~
-                { : $ = JsonVal.jInt `n; toString(n) } ~
-                { : $ = JsonVal.jBool `b; ({ : b = Bool.true; "true" } ~ { : "false" })(unit) } ~
-                { : "" }
-              );
-              pm := pm.get.put(k, vStr)
+              ({ : startsWith(k, "__") = Bool.true; unit } ~
+               { :
+                 `vStr = m.get(k) | (
+                   { : $ = JsonVal.jStr `s; s } ~
+                   { : $ = JsonVal.jInt `n; toString(n) } ~
+                   { : $ = JsonVal.jBool `b; ({ : b = Bool.true; "true" } ~ { : "false" })(unit) } ~
+                   { : "" }
+                 );
+                 pm := pm.get.put(k, vStr)
+               })(unit)
             od;
             unit
           } ~
@@ -249,6 +414,25 @@
         ("args", JsonVal.jArr(aJs.get))
       ])
     } ~
+    { : $ = LiveEffect.fxPgQuery `pq;
+      `aJs = local List(Any) [];
+      for `a in pq.args do aJs := listAppend(aJs.get, JsonVal.jStr(a)) od;
+      jObjPairs([
+        ("kind", JsonVal.jStr("pg_query")),
+        ("reqId", JsonVal.jStr(pq.reqId)),
+        ("sql", JsonVal.jStr(pq.sql)),
+        ("args", JsonVal.jArr(aJs.get))
+      ])
+    } ~
+    { : $ = LiveEffect.fxPgTx `pt;
+      `sJs = local List(Any) [];
+      for `st in pt.stmts do sJs := listAppend(sJs.get, pgStmtToJson(st)) od;
+      jObjPairs([
+        ("kind", JsonVal.jStr("pg_tx")),
+        ("reqId", JsonVal.jStr(pt.reqId)),
+        ("stmts", JsonVal.jArr(sJs.get))
+      ])
+    } ~
     { : $ = LiveEffect.fxCustom `cu;
       jObjPairs([
         ("kind", JsonVal.jStr(cu.kind)),
@@ -259,16 +443,20 @@
   )
 };
 
-`liveEncodePatchFrame = { LiveStepResult`res ~>> String :
+`liveEffectsToJsonArr = { List(LiveEffect)`fxs ~>> JsonVal :
   `fxJs = local List(Any) [];
-  for `fx in res.effects do
+  for `fx in fxs do
     fxJs := listAppend(fxJs.get, liveEffectToJson(fx))
   od;
+  JsonVal.jArr(fxJs.get)
+};
+
+`liveEncodePatchFrame = { LiveStepResult`res ~>> String :
   `frame = jObjPairs([
     ("type", JsonVal.jStr("patch")),
     ("seq", JsonVal.jInt(res.session.seq)),
     ("ops", vpatchesToJson(res.patches)),
-    ("effects", JsonVal.jArr(fxJs.get))
+    ("effects", liveEffectsToJsonArr(res.effects))
   ]);
   jsonEncode(frame)
 };

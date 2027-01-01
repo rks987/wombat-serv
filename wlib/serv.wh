@@ -1,17 +1,18 @@
-%/include wombat.wh
-%/include std/json.wh
-%/include serv/vdom.wh
-%/include serv/diff.wh
-%/include serv/live.wh
-%/include serv/transport.wh
+%/include serv/secure.wh
 %/include serv/pg.wh
 
-# wlib/serv.wh -- Umbrella header for Wombat4 Server & Pure LiveView Core (`wombat-serv`)
+# wlib/serv.wh -- Full Backward-Compatible Umbrella Header for `wombat-serv`
 #
-# Compile programs against core `wombat` using `-I ../wombat-serv/wlib`:
-#   ../wombat/build/wombat_c -I wlib check ../wombat/wlib examples/counter_live.w
-#   ../wombat/build/wombat_c -I wlib check-tla ../wombat/wlib examples/checkout_live.w
+# For `%^secure` apps & zero-authority BEAM workers:
+#   - Pure core (passes `PolicyCap(io(∅), noStatic, noEvil, noExtern)`): `%/include serv/core.wh`
+#   - `%^secure` BEAM/WASM LiveView stack (`PortCap`, zero `io.wh`):     `%/include serv/secure.wh`
+#   - Legacy/standalone CLI (includes opt-out `runCmd` `serv/pg.wh`):     `%/include serv.wh`
 
 %^package wombat.serv
+
+# Legacy convenience wrapper for non-secure worker scripts
+`liveServeStdio = { LiveApp`app ~>> Unit :
+  liveServePort(app, capPort(rootCapFromOs(unit)))
+};
 
 %^export all

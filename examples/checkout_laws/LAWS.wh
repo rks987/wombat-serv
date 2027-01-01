@@ -1,0 +1,137 @@
+# examples/checkout_laws/LAWS.wh -- Hardened %^secure Checkout Contract
+#
+# Verified by:
+#   ../wombat/build/wombat_c -I wlib verify-laws --secure ../wombat/wlib examples/checkout_laws
+#
+# Enforces:
+#   1. `%^secure` across PROOF.w (blocks ambient IO, static globals, evil arrows, operator tampering)
+#   2. Algebraic conservation & single-charge bounds (discharged by built-in `omega`, zero `$TBS`)
+#   3. Exhaustive TLA+ safety, liveness & finite-state stuttering refinement (`Unchanged%`, `Refines%`)
+#   4. Supply-chain capability lock (`PolicyCap(io(∅), noStatic, noEvil, noExtern)`)
+
+%^secure
+%^import wombat.spec.nat
+%^import wombat.spec.temporal
+
+# 1. Algebraic conservation & single-submission laws (verified by `omega` & `check-prop`)
+`OrderChargeConserves% : Prop =
+  ∀%{ Nat`bal * Nat`price =>> Prop :
+    (price <=% bal) Implies% (((bal - price) + price) =% bal)
+  };
+
+`SingleSubmissionBound% : Prop =
+  ∀%{ Nat`subs =>> Prop :
+    (subs =% 0) Implies% ((subs + 1) <=% 1)
+  };
+
+# 2. Abstract Business Checkout Spec (3-step Auth -> Charge -> Settle)
+`AbsCkState = < :
+  `loggedIn : Bool;
+  `submissions : Nat;
+  `settled : Bool;
+>;
+
+`AbsCkVars = { AbsCkState`s =>> Bool * Nat * Bool : (s.loggedIn, s.submissions, s.settled) };
+
+`AbsCkInit : StateProp(AbsCkState) =
+  { AbsCkState`s =>> Prop :
+    (s.loggedIn =% Bool.false) And% (s.submissions =% 0) And% (s.settled =% Bool.false)
+  };
+
+`AbsCkNext : StepProp(AbsCkState) =
+  { AbsCkState`s * AbsCkState`s' =>> Prop :
+    ((s.loggedIn =% Bool.false) And% (s'.loggedIn =% Bool.true) And% Unchanged%([s.submissions, s.settled]))
+    Or%
+    ((s.loggedIn =% Bool.true) And% (s.submissions =% 0) And% (s.settled =% Bool.false)
+      And% (s'.submissions =% 1) And% Unchanged%([s.loggedIn, s.settled]))
+    Or%
+    ((s.submissions =% 1) And% (s.settled =% Bool.false)
+      And% (s'.settled =% Bool.true) And% Unchanged%([s.loggedIn, s.submissions]))
+    Or%
+    ((s.settled =% Bool.true) And% Unchanged%([s.loggedIn, s.submissions, s.settled]))
+  };
+
+`AbsCheckoutSpec : TempProp(AbsCkState) =
+  AbsCkInit And% □%[AbsCkNext]_AbsCkVars;
+
+# 3. Concrete Multi-Stage LiveView Checkout Spec (adds UI `cart`/`review` stuttering steps)
+`CkState = < :
+  `phase : String;
+  `loggedIn : Bool;
+  `items : Nat;
+  `submissions : Nat;
+  `settled : Bool;
+>;
+
+`CkVars = { CkState`s =>> String * Bool * Nat * Nat * Bool :
+  (s.phase, s.loggedIn, s.items, s.submissions, s.settled)
+};
+
+`CkInit : StateProp(CkState) =
+  { CkState`s =>> Prop :
+    (s.phase =% "cart") And% (s.loggedIn =% Bool.false)
+    And% (s.items =% 0) And% (s.submissions =% 0) And% (s.settled =% Bool.false)
+  };
+
+`CkLogin : StepProp(CkState) =
+  { CkState`s * CkState`s' =>> Prop :
+    (s.loggedIn =% Bool.false) And% (s'.loggedIn =% Bool.true)
+    And% Unchanged%([s.phase, s.items, s.submissions, s.settled])
+  };
+
+`CkAddItem : StepProp(CkState) =
+  { CkState`s * CkState`s' =>> Prop :
+    (s.phase =% "cart") And% (s.items <% 2) And% (s'.items =% s.items + 1)
+    And% Unchanged%([s.phase, s.loggedIn, s.submissions, s.settled])
+  };
+
+`CkReview : StepProp(CkState) =
+  { CkState`s * CkState`s' =>> Prop :
+    (s.phase =% "cart") And% (s.loggedIn =% Bool.true) And% (s.items >% 0)
+    And% (s'.phase =% "review")
+    And% Unchanged%([s.loggedIn, s.items, s.submissions, s.settled])
+  };
+
+`CkSubmit : StepProp(CkState) =
+  { CkState`s * CkState`s' =>> Prop :
+    (s.phase =% "review") And% (s.loggedIn =% Bool.true) And% (s.submissions =% 0)
+    And% (s'.phase =% "submitting") And% (s'.submissions =% s.submissions + 1)
+    And% Unchanged%([s.loggedIn, s.items, s.settled])
+  };
+
+`CkSettle : StepProp(CkState) =
+  { CkState`s * CkState`s' =>> Prop :
+    (s.phase =% "submitting")
+    And% ((s'.phase =% "confirmed") Or% (s'.phase =% "failed"))
+    And% (s'.settled =% Bool.true)
+    And% Unchanged%([s.loggedIn, s.items, s.submissions])
+  };
+
+`CkNext : StepProp(CkState) =
+  { CkState`s * CkState`s' =>> Prop :
+    CkLogin(s, s') Or% CkAddItem(s, s') Or% CkReview(s, s') Or% CkSubmit(s, s') Or% CkSettle(s, s')
+  };
+
+`CheckoutSpec : TempProp(CkState) =
+  CkInit And% □%[CkNext]_CkVars And% WF%(CkVars, CkSettle);
+
+`absCkMap = { CkState`s =>> AbsCkState :
+  @<AbsCkState : loggedIn = s.loggedIn; submissions = s.submissions; settled = s.settled;>
+};
+
+`CheckoutNoDoubleCharge% =
+  CheckoutSpec Implies% □%{ CkState`s =>> Prop : s.submissions <=% 1 };
+
+`CheckoutAuthGuard% =
+  CheckoutSpec Implies% □%{ CkState`s =>> Prop :
+    Not%((s.loggedIn =% Bool.false) And% ((s.phase =% "submitting") Or% (s.phase =% "confirmed")))
+  };
+
+`CkSubmitting : StateProp(CkState) = { CkState`s =>> Prop : s.phase =% "submitting" };
+`CkSettled    : StateProp(CkState) = { CkState`s =>> Prop : (s.phase =% "confirmed") Or% (s.phase =% "failed") };
+`CheckoutSettles% = CheckoutSpec Implies% (CkSubmitting ↝% CkSettled);
+
+`CheckoutRefinesAbs% = CheckoutSpec Implies% Refines%(AbsCheckoutSpec, absCkMap);
+
+# 4. Supply-Chain Capability Policy Law
+`CheckoutCapPolicy% : Prop = PolicyCap(io(∅), noStatic, noEvil, noExtern);

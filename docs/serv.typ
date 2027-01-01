@@ -164,16 +164,15 @@ Compiled to `build/wombat_pg` with `-std=c99 -O2 -Wall -Wextra -Werror -lpq` (32
 - *Lazy `ActionStream(PgRow)` cursors:* `pgStream(conn, stmt)` returns an `ActionStream(PgRow)` consumed directly with #raw("for `row in pgStream(conn, stmt) do ... od").
 - *ACID `pgTx` mapped to Wombat4 `~>`:* #raw("pgTx(conn, { PgTx`tx ~> ... })") stages statements via `txAdd`. If any Wombat4 guard inside the `~>` block fails, nothing is committed; if Postgres rejects any statement (e.g. a `CHECK (balance >= 0)` or `UNIQUE` violation), `wombat_pg` executes `ROLLBACK` and `pgTx` fails cleanly so a surrounding `~` branch handles it.
 
-= Formal Verification (`check-tla`), Examples & Test Suite
+= Formal Verification (`%^secure`, `verify-laws`, `check-tla`) & WebAssembly
 
-Because every LiveView's state is a small `Structure` and its transitions are pure relations, safety and liveness invariants are exhaustively model-checked with core Wombat4's Mini-TLC (`wombat_c check-tla`) in `examples/live_tla.w`:
+Because `wlib/serv/core.wh` (`vdom`, `diff`, `pg_schema`, `live`) is 100% pure, zero-`static`, and zero-I/O, it integrates natively with Wombat4's Opt-In Secure Mode (`%^secure` / `--secure`):
 
-- `CtrBoundSafe%`: Counter never exceeds its declared bound.
-- `CheckoutNoDoubleCharge%`: `submissions <=% 1` holds in every reachable state (even under repeated clicks).
-- `CheckoutAuthGuard%`: Never enters `"submitting"` or `"confirmed"` while `loggedIn =% Bool.false`.
-- `CheckoutSettles%`: `(phase =% "submitting") ↝% ((phase =% "confirmed") Or% (phase =% "failed"))` under weak fairness `WF%`.
+- *Hardened `LAWS.wh` / `PROOF.w` contracts:* `examples/serv_core_laws/` and `examples/checkout_laws/` pass `wombat_c -I wlib verify-laws --secure`, locking down `PolicyCap(io(∅), noStatic, noEvil, noExtern)`, `omega` conservation/monotonicity laws, separation symmetry (`Disjoint%`), `Unchanged%` frame conditions, safety (`CheckoutNoDoubleCharge%`, `CheckoutAuthGuard%`), liveness (`CheckoutSettles%`), and stuttering refinement (`CheckoutRefinesAbs%`: concrete UI state machine refines `AbsCheckoutSpec`), alongside `check-prop` fuzzing, `wombat-wi-v2` SHA-256 manifests (`emit-wi`/`check-wi`), and `-O0` vs `-O2` `validate-opt --secure`.
+- *Zero-authority BEAM workers (`PortCap` + `fxPgQuery`/`fxPgTx`):* All live workers (`counter_worker.w`, `checkout_worker.w`, `todos_pg_worker.w`) include `%/include serv/secure.wh` + `%^secure` and hold only `PortCap` (`liveServePort`). Database reads/transactions flow through BEAM's persistent `WombatLive.PgWorker` (`db_reply`) with zero worker `runCmd` or `/tmp` files, while untrusted browser inputs (`Untrusted` -> `validate*`), HMAC-SHA256 `HttpOnly` sessions, WebSocket `Origin`/size guards, and `.client` vs `.server` event separation enforce trust boundaries end to end.
+- *Client-side WebAssembly (`emcc -DWOMBAT_NO_MAIN -DWOMBAT_EMBEDDED`):* `examples/counter_wasm.w` + `c_src/wombat_wasm_live.c` compile pure `%^secure` LiveViews directly into browser `.wasm` driven by `WombatLive.connectWasm` in `client/wombat_live.js` (`make serve-wasm-demo`).
 
-Three live runnable applications are included (`make serve-counter`, `make serve-checkout`, `make serve-todos-pg`), and `make test` (`tests/run_tests.sh`) runs *35 automated zero-Python checks*: static type/totality/effect-promotion checks, 0-warning linting, Mini-TLC TLA+, native VDom diff/apply round-trip tests, live BEAM/OTP 2-tab WebSocket PubSub + `fxSchedule` timer tests, and live ephemeral PostgreSQL 18.3 `libpq` + `LISTEN`/`NOTIFY` + external `psql` push tests.
+`make test` (`tests/run_tests.sh`) runs the full automated zero-Python verification suite covering `--secure` static checks (positive & negative), 0-warning linting, `check-tla`, `verify-laws --secure`, `check-prop`, `emit-wi`/`check-wi`, `validate-opt --secure`, `build-sep`, deterministic `simPortCap` & `Secret`/`ProtocolSpec`/`Saga` tests, live BEAM/OTP WebSocket + HMAC/Origin/spoof-guard tests, ephemeral PostgreSQL 18 `libpq` + zero-authority `LISTEN`/`NOTIFY` + `psql` push tests, and Emscripten WASM + Node.js execution.
 
 #pagebreak()
 #set heading(numbering: none)

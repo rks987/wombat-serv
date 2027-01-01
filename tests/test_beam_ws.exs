@@ -1,5 +1,5 @@
 #!/usr/bin/env elixir
-# tests/test_beam_ws.exs -- Live End-to-End HTTP + RFC 6455 WebSocket + PubSub + Timer Test
+# tests/test_beam_ws.exs -- Live End-to-End HTTP + RFC 6455 WebSocket + PubSub + Timer + Security Tests
 #
 # Usage:
 #   elixir tests/test_beam_ws.exs <counter_worker_bin> <checkout_worker_bin>
@@ -7,9 +7,10 @@
 defmodule WsTestClient do
   import Bitwise
 
-  def http_get(port, path) do
+  def http_get(port, path, extra_headers \\ []) do
     {:ok, sock} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false], 3_000)
-    req = "GET #{path} HTTP/1.1\r\nHost: 127.0.0.1:#{port}\r\nConnection: close\r\n\r\n"
+    hdrs = Enum.map_join(extra_headers, "", fn {k, v} -> "#{k}: #{v}\r\n" end)
+    req = "GET #{path} HTTP/1.1\r\nHost: 127.0.0.1:#{port}\r\n#{hdrs}Connection: close\r\n\r\n"
     :ok = :gen_tcp.send(sock, req)
     body = recv_all(sock, <<>>)
     :gen_tcp.close(sock)
@@ -23,18 +24,25 @@ defmodule WsTestClient do
     end
   end
 
-  def ws_connect(port, path \\ "/live/ws") do
+  def ws_connect_raw(port, path \\ "/live/ws", extra_headers \\ []) do
     {:ok, sock} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false], 3_000)
     key = Base.encode64(:crypto.strong_rand_bytes(16))
+    hdrs = Enum.map_join(extra_headers, "", fn {k, v} -> "#{k}: #{v}\r\n" end)
     req =
       "GET #{path} HTTP/1.1\r\n" <>
       "Host: 127.0.0.1:#{port}\r\n" <>
       "Upgrade: websocket\r\n" <>
       "Connection: Upgrade\r\n" <>
       "Sec-WebSocket-Key: #{key}\r\n" <>
-      "Sec-WebSocket-Version: 13\r\n\r\n"
+      "Sec-WebSocket-Version: 13\r\n" <>
+      hdrs <> "\r\n"
     :ok = :gen_tcp.send(sock, req)
     {:ok, resp} = read_until_hdr(sock, <<>>)
+    {sock, key, resp}
+  end
+
+  def ws_connect(port, path \\ "/live/ws", extra_headers \\ []) do
+    {sock, key, resp} = ws_connect_raw(port, path, extra_headers)
     true = String.contains?(resp, "101 Switching Protocols")
     expected_accept = :crypto.hash(:sha, key <> "258EAFA5-E914-47DA-95CA-C5AB0DC85B11") |> Base.encode64()
     true = String.contains?(resp, expected_accept)
@@ -88,6 +96,12 @@ defmodule WsTestClient do
     JSON.decode!(payload)
   end
 
+  def sign_session(claims, secret) do
+    payload = JSON.encode!(claims) |> Base.url_encode64(padding: false)
+    sig = :crypto.mac(:hmac, :sha256, secret, payload) |> Base.url_encode64(padding: false)
+    payload <> "." <> sig
+  end
+
   def wait_listening(server_port, attempts \\ 40) do
     case :gen_tcp.connect({127, 0, 0, 1}, server_port, [:binary, active: false], 200) do
       {:ok, s} -> :gen_tcp.close(s); :ok
@@ -99,12 +113,12 @@ defmodule WsTestClient do
     end
   end
 
-  def start_server(server_script, worker_bin, tcp_port) do
+  def start_server(server_script, worker_bin, tcp_port, extra_args \\ []) do
     port =
       Port.open({:spawn_executable, System.find_executable("elixir")}, [
         :binary,
         :stderr_to_stdout,
-        args: [server_script, "--worker", worker_bin, "--port", Integer.to_string(tcp_port)]
+        args: [server_script, "--worker", worker_bin, "--port", Integer.to_string(tcp_port)] ++ extra_args
       ])
     wait_listening(tcp_port)
     port
@@ -127,8 +141,8 @@ end
 
 [counter_bin, checkout_bin] = System.argv()
 server_script = Path.expand("../beam/wombat_live_server.exs", __DIR__)
+test_secret = "wombat-test-hmac-secret-key-2027"
 
-# Pick two free local TCP ports via ephemeral binds
 free_port = fn ->
   {:ok, l} = :gen_tcp.listen(0, [:binary, reuseaddr: true])
   {:ok, p} = :inet.port(l)
@@ -139,8 +153,8 @@ end
 p1 = free_port.()
 p2 = free_port.()
 
-# === 1. Test Counter LiveView (HTTP SSR + Query Params + 2-Tab WebSocket PubSub) ===
-srv1 = WsTestClient.start_server(server_script, counter_bin, p1)
+# === 1. Test Counter LiveView (HTTP SSR + Query Params + 2-Tab WebSocket PubSub + Origin Guard) ===
+srv1 = WsTestClient.start_server(server_script, counter_bin, p1, ["--session-secret", test_secret])
 try do
   html = WsTestClient.http_get(p1, "/")
   true = String.contains?(html, "200 OK")
@@ -150,15 +164,25 @@ try do
   html10 = WsTestClient.http_get(p1, "/?start=10")
   true = String.contains?(html10, "<strong>10</strong>")
 
+  # CSWSH protection: cross-origin WebSocket upgrade must be rejected with 403!
+  {evil_sock, _, evil_resp} = WsTestClient.ws_connect_raw(p1, "/live/ws", [{"Origin", "https://evil.example"}])
+  true = String.contains?(evil_resp, "403 Forbidden")
+  :gen_tcp.close(evil_sock)
+
   js = WsTestClient.http_get(p1, "/wombat_live.js")
   true = String.contains?(js, "window.WombatLive")
 
   health = WsTestClient.http_get(p1, "/health")
   true = String.contains?(health, "{\"status\":\"ok\"}")
 
-  # Two live browser tabs connected simultaneously
-  tab1 = WsTestClient.ws_connect(p1)
-  tab2 = WsTestClient.ws_connect(p1)
+  # Two live browser tabs connected simultaneously (matching Origin allowed)
+  tab1 = WsTestClient.ws_connect(p1, "/live/ws", [{"Origin", "http://127.0.0.1:#{p1}"}])
+  tab2 = WsTestClient.ws_connect(p1, "/live/ws", [{"Origin", "http://127.0.0.1:#{p1}"}])
+
+  # Client trying to spoof reserved `__pubsub:counter:updated` is rejected!
+  WsTestClient.ws_send_json(tab1, %{"type" => "event", "name" => "__pubsub:counter:updated", "params" => %{"payload" => "999"}})
+  spoof_err = WsTestClient.ws_recv_json(tab1)
+  "error" = spoof_err["type"]
 
   # Tab 1 clicks "+" -> Tab 1 gets patch (count=1) AND Tab 2 gets BEAM PubSub sync patch!
   WsTestClient.ws_send_json(tab1, %{"type" => "event", "name" => "inc", "params" => %{}})
@@ -181,14 +205,27 @@ try do
 
   :gen_tcp.close(tab1)
   :gen_tcp.close(tab2)
-  IO.puts("[beam-ws] Counter SSR + QueryMount + 2-Tab PubSub + Lock OK")
+  IO.puts("[beam-ws] Counter SSR + QueryMount + 2-Tab PubSub + Lock + Origin/Spoof Guard OK")
 after
   WsTestClient.stop_server(srv1)
 end
 
-# === 2. Test Checkout LiveView (Auth Guard + Double-Click Guard + BEAM `fxSchedule` Timer) ===
-srv2 = WsTestClient.start_server(server_script, checkout_bin, p2)
+# === 2. Test Checkout LiveView (HMAC Session + Query-Spoof Rejection + Timer-Spoof Rejection + fxSchedule) ===
+srv2 = WsTestClient.start_server(server_script, checkout_bin, p2, ["--session-secret", test_secret])
 try do
+  # Query-string auth spoofing (`/?user=admin&__session:user=admin`) MUST stay Logged out!
+  spoof_html = WsTestClient.http_get(p2, "/?user=admin&__session:user=admin")
+  true = String.contains?(spoof_html, "Logged out")
+
+  # Tampered HMAC cookie MUST stay Logged out!
+  bad_cookie_html = WsTestClient.http_get(p2, "/", [{"Cookie", "wombat_session=eyJ1c2VyIjoiYWRtaW4ifQ.badsignature"}])
+  true = String.contains?(bad_cookie_html, "Logged out")
+
+  # Valid HMAC-SHA256 signed session cookie authenticates cleanly!
+  valid_tok = WsTestClient.sign_session(%{"user" => "alice"}, test_secret)
+  authed_html = WsTestClient.http_get(p2, "/", [{"Cookie", "wombat_session=#{valid_tok}"}])
+  true = String.contains?(authed_html, "Logged in")
+
   ws = WsTestClient.ws_connect(p2)
 
   # Review while logged out -> blocked (0 patches)
@@ -207,20 +244,25 @@ try do
   sub_msg = WsTestClient.ws_recv_json(ws)
   true = Enum.any?(sub_msg["effects"], fn fx -> fx["kind"] == "schedule" and fx["event"] == "payment_ok" end)
 
+  # Browser trying to spoof `payment_ok` directly -> ignored (0 ops, does NOT confirm!)
+  WsTestClient.ws_send_json(ws, %{"type" => "event", "name" => "payment_ok", "params" => %{"order_id" => "forged"}})
+  spoof_pay = WsTestClient.ws_recv_json(ws)
+  [] = spoof_pay["ops"]
+
   # Immediate double-click submit -> 0 ops, 0 effects!
   WsTestClient.ws_send_json(ws, %{"type" => "event", "name" => "submit", "params" => %{}})
   dbl_msg = WsTestClient.ws_recv_json(ws)
   [] = dbl_msg["ops"]
   [] = dbl_msg["effects"]
 
-  # Wait for BEAM Process.send_after(800ms) to trigger `payment_ok` automatically!
+  # Wait for trusted BEAM Process.send_after(800ms) timer to settle `payment_ok`!
   settled = WsTestClient.ws_recv_json(ws, 3_000)
   "patch" = settled["type"]
   settled_json = JSON.encode!(settled)
   true = String.contains?(settled_json, "Order confirmed: ord-wombat-001")
 
   :gen_tcp.close(ws)
-  IO.puts("[beam-ws] Checkout AuthGuard + DoubleClick + BEAM fxSchedule Auto-Settle OK")
+  IO.puts("[beam-ws] Checkout AuthGuard + HMAC Session + SpoofGuard + DoubleClick + BEAM fxSchedule Auto-Settle OK")
 after
   WsTestClient.stop_server(srv2)
 end

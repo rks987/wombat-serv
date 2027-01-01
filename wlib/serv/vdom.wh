@@ -1,8 +1,10 @@
 # wlib/serv/vdom.wh -- Typed, XSS-Safe Virtual DOM & SSR HTML Renderer for Wombat4
 #
-# Pure timeless VDom living in Wombat4's small Topos:
+# Pure timeless VDom living in Wombat4's small Topos (`%^secure` clean):
 #   - `VNode.vText(s)` is ALWAYS HTML-escaped (`&`, `<`, `>`, `"`, `'`) — XSS-safe by construction.
-#   - `VNode.vRawHtml(s)` is an explicit opt-in boundary for trusted markup.
+#   - `vdomRenderHtml` validates HTML tag names and attribute names to prevent tag/attr breakout.
+#   - `TrustedHtml` (`vTrustedHtml`) & `SafeUrl` (`validateSafeUrl` / `vHref`) enforce explicit
+#     refinement gates for raw markup and URLs under `%^secure`.
 #   - All recursive helpers use private `local` accumulators and promote automatically
 #     from `~>>` to pure `=>>` via Local Effect Encapsulation.
 
@@ -12,6 +14,8 @@
 %^import wombat.std.list
 %^import wombat.std.map
 %^import wombat.std.json
+%^import wombat.std.cap
+%^import wombat.std.sec
 
 # --- Core VDom Data Types ---
 
@@ -32,6 +36,154 @@
   .vElem -> VElemData,
   .vRawHtml -> String
 );
+
+# Explicit refinement wrapper types for `%^secure` HTML/URL boundaries
+`TrustedHtml = < :
+  `html : String;
+>;
+
+`SafeUrl = < :
+  `href : String;
+>;
+
+# --- Pure HTML Tag, Attribute & URL Validators (`wombat.std.sec` compatible) ---
+
+`vCharIsLowerAlpha = { Nat`c =>> Bool :
+  ({ : 97 <= c <= 122; Bool.true } ~ { : Bool.false })(unit)
+};
+
+`vCharIsAlpha = { Nat`c =>> Bool :
+  ({ : 65 <= c <= 90; Bool.true } ~
+   { : 97 <= c <= 122; Bool.true } ~
+   { : Bool.false })(unit)
+};
+
+`vCharIsTagCont = { Nat`c =>> Bool :
+  ({ : 97 <= c <= 122; Bool.true } ~
+   { : 48 <= c <= 57; Bool.true } ~
+   { : c = 45; Bool.true } ~
+   { : Bool.false })(unit)
+};
+
+`vCharIsAttrCont = { Nat`c =>> Bool :
+  ({ : 65 <= c <= 90; Bool.true } ~
+   { : 97 <= c <= 122; Bool.true } ~
+   { : 48 <= c <= 57; Bool.true } ~
+   { : c = 45; Bool.true } ~
+   { : c = 95; Bool.true } ~
+   { : Bool.false })(unit)
+};
+
+# Validate HTML element tag name (`[a-z][a-z0-9-]{0,31}`)
+`isSafeHtmlTag = { String`tag ~>> Bool :
+  `n = tag.length;
+  ({ : n = 0; Bool.false } ~
+   { : n > 32; Bool.false } ~
+   { : vCharIsLowerAlpha(charCode(tag.charAt(0))) = Bool.false; Bool.false } ~
+   { :
+     `ok = local(Bool, Bool.true);
+     `i = local Nat 1;
+     `loop = { :
+       ({ : i.get >= n; unit } ~
+        { : ok.get = Bool.false; unit } ~
+        { :
+          ({ : vCharIsTagCont(charCode(tag.charAt(i.get))) = Bool.false; ok := Bool.false } ~ { : unit })(unit);
+          i +:= 1;
+          loop()
+        })(unit)
+     };
+     loop();
+     ok.get
+   })(unit)
+};
+
+# Validate HTML attribute name (`[a-zA-Z][a-zA-Z0-9_-]{0,63}`, rejects spaces/quotes/angle brackets)
+`isSafeAttrName = { String`name ~>> Bool :
+  `n = name.length;
+  ({ : n = 0; Bool.false } ~
+   { : n > 64; Bool.false } ~
+   { : vCharIsAlpha(charCode(name.charAt(0))) = Bool.false; Bool.false } ~
+   { :
+     `ok = local(Bool, Bool.true);
+     `i = local Nat 1;
+     `loop = { :
+       ({ : i.get >= n; unit } ~
+        { : ok.get = Bool.false; unit } ~
+        { :
+          ({ : vCharIsAttrCont(charCode(name.charAt(i.get))) = Bool.false; ok := Bool.false } ~ { : unit })(unit);
+          i +:= 1;
+          loop()
+        })(unit)
+     };
+     loop();
+     ok.get
+   })(unit)
+};
+
+`isInlineEventAttr = { String`name =>> Bool :
+  ({ : name.length >= 3;
+       ({ : startsWith(name, "on") = Bool.true; Bool.true } ~
+        { : startsWith(name, "ON") = Bool.true; Bool.true } ~
+        { : startsWith(name, "On") = Bool.true; Bool.true } ~
+        { : startsWith(name, "oN") = Bool.true; Bool.true } ~
+        { : Bool.false })(unit)
+   } ~ { : Bool.false })(unit)
+};
+
+# Sanitizer (`validate*` clears Untrusted taint in `compiler_w/secure.wh`!):
+# Accepts relative `/...` (not protocol-relative `//...`) or `https://...` / `http://...`,
+# rejecting `javascript:`, `data:`, `vbscript:`, and control characters.
+`validateSafeUrl = { Untrusted`u ~>> Outcome :
+  `s = strTrim(u.raw);
+  `n = s.length;
+  ({ : n = 0; Outcome.err(ParseFault.emptyInput("empty URL")) } ~
+   { : n > 2048; Outcome.err(ParseFault.tooLong("URL exceeds 2048 chars")) } ~
+   { :
+     `ctrlOk = local(Bool, Bool.true);
+     `i = local Nat 0;
+     `loop = { :
+       ({ : i.get >= n; unit } ~
+        { : ctrlOk.get = Bool.false; unit } ~
+        { :
+          `c = charCode(s.charAt(i.get));
+          ({ : c <= 32; ctrlOk := Bool.false } ~ { : unit })(unit);
+          i +:= 1;
+          loop()
+        })(unit)
+     };
+     loop();
+     ({ : ctrlOk.get = Bool.false; Outcome.err(ParseFault.badChars("control/space char forbidden in URL")) } ~
+      { : startsWith(s, "//") = Bool.true; Outcome.err(ParseFault.badChars("protocol-relative URL forbidden")) } ~
+      { : startsWith(s, "/") = Bool.true; Outcome.ok(@<SafeUrl : href = s; >) } ~
+      { : startsWith(s, "https://") = Bool.true; Outcome.ok(@<SafeUrl : href = s; >) } ~
+      { : startsWith(s, "http://") = Bool.true; Outcome.ok(@<SafeUrl : href = s; >) } ~
+      { : Outcome.err(ParseFault.badChars("URL must start with '/', 'https://', or 'http://'")) })(unit)
+   })(unit)
+};
+
+`trustStaticHtml = { String`s =>> TrustedHtml :
+  @<TrustedHtml : html = s; >
+};
+
+`vTrustedHtml = { TrustedHtml`t =>> VNode :
+  VNode.vRawHtml(t.html)
+};
+
+`vHref = { SafeUrl`u =>> VAttr :
+  @<VAttr : name = "href"; val = u.href; >
+};
+
+`vSafeAttr = { String`name * String`val ~>> Outcome :
+  ({ : isSafeAttrName(name) = Bool.false; Outcome.err(ParseFault.badChars("unsafe HTML attribute name: " + name)) } ~
+   { : isInlineEventAttr(name) = Bool.true; Outcome.err(ParseFault.badChars("inline JS event attribute forbidden: " + name)) } ~
+   { : ({ : name = "href"; Bool.true } ~ { : name = "src"; Bool.true } ~ { : name = "action"; Bool.true } ~ { : Bool.false })(unit) = Bool.true;
+     validateSafeUrl(untrustedWrap(val)) | (
+       { : $ = Outcome.ok `u; Outcome.ok(@<VAttr : name = name; val = u.href; >) } ~
+       { : $ }
+     )
+   } ~
+   { : Outcome.ok(@<VAttr : name = name; val = val; >) })(unit)
+};
 
 # --- Constructors & Attribute Helpers ---
 
@@ -116,14 +268,17 @@
     { : $ = VNode.vText `s; htmlEscape(s) } ~
     { : $ = VNode.vRawHtml `s; s } ~
     { : $ = VNode.vElem `el;
-      `parts = local List(String) ["<" + el.tag];
+      `safeTag = ({ : isSafeHtmlTag(el.tag) = Bool.true; el.tag } ~ { : "span" })(unit);
+      `parts = local List(String) ["<" + safeTag];
       ({ : el.key.length > 0;
          parts := listAppend(parts.get, " data-w-key=\"" + htmlEscape(el.key) + "\"")
        } ~ { : unit })(unit);
       for `at in el.attrs do
-        parts := listAppend(parts.get, " " + at.name + "=\"" + htmlEscape(at.val) + "\"")
+        ({ : isSafeAttrName(at.name) = Bool.true; isInlineEventAttr(at.name) = Bool.false;
+           parts := listAppend(parts.get, " " + at.name + "=\"" + htmlEscape(at.val) + "\"")
+         } ~ { : unit })(unit)
       od;
-      ({ : VOID_HTML_TAGS.has(el.tag) = Bool.true;
+      ({ : VOID_HTML_TAGS.has(safeTag) = Bool.true;
          parts := listAppend(parts.get, ">");
          strJoin("", parts.get)
        } ~
@@ -132,7 +287,7 @@
          for `ch in el.children do
            parts := listAppend(parts.get, vdomRenderHtml(ch))
          od;
-         parts := listAppend(parts.get, "</" + el.tag + ">");
+         parts := listAppend(parts.get, "</" + safeTag + ">");
          strJoin("", parts.get)
        })(unit)
     } ~
@@ -224,9 +379,12 @@
       ])
     } ~
     { : $ = VNode.vElem `el;
+      `safeTag = ({ : isSafeHtmlTag(el.tag) = Bool.true; el.tag } ~ { : "span" })(unit);
       `attrPairs = local List(Any) [];
       for `at in el.attrs do
-        attrPairs := listAppend(attrPairs.get, (at.name, JsonVal.jStr(at.val)))
+        ({ : isSafeAttrName(at.name) = Bool.true; isInlineEventAttr(at.name) = Bool.false;
+           attrPairs := listAppend(attrPairs.get, (at.name, JsonVal.jStr(at.val)))
+         } ~ { : unit })(unit)
       od;
       `childJs = local List(Any) [];
       for `ch in el.children do
@@ -234,7 +392,7 @@
       od;
       `base = [
         ("t", JsonVal.jStr("el")),
-        ("tag", JsonVal.jStr(el.tag)),
+        ("tag", JsonVal.jStr(safeTag)),
         ("a", jObjPairs(attrPairs.get)),
         ("c", JsonVal.jArr(childJs.get))
       ];

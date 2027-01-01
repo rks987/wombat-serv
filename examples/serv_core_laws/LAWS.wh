@@ -1,0 +1,27 @@
+# examples/serv_core_laws/LAWS.wh -- Supply-Chain & Separation Contract for `wlib/serv/core.wh`
+#
+# Locks down the pure LiveView/VDom/Diff/PgSchema core (`wlib/serv/core.wh`):
+#   - Zero external I/O (`io(∅)`), zero ambient mutable `static` (`noStatic`),
+#     zero undischarged evil arrows (`noEvil`), zero un-audited `@extern` FFI (`noExtern`).
+#   - Monotonic LiveSession sequence counter & separation symmetry for disjoint session refs.
+
+%^secure
+%^import wombat.spec.nat
+%^import wombat.spec.sep
+
+`SeqMonotonic% : Prop =
+  ∀%{ Nat`seq =>> Prop :
+    seq <% (seq + 1)
+  };
+
+`PatchLenNonNeg% : Prop =
+  ∀%{ Nat`a * Nat`b =>> Prop :
+    (a + b) >=% a
+  };
+
+`DisjointSessionSym% : Prop =
+  ∀%{ Assignable(Nat)`s1 * Assignable(Nat)`s2 =>> Prop :
+    Disjoint%(s1, s2) Implies% Disjoint%(s2, s1)
+  };
+
+`ServCoreCapPolicy% : Prop = PolicyCap(io(∅), noStatic, noEvil, noExtern);
