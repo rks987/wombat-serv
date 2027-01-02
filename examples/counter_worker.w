@@ -14,6 +14,7 @@
 `CounterLiveState = < :
   `count : Int;
   `locked : Bool;
+  `topic : String;
   `syncNote : String;
 >;
 
@@ -31,51 +32,59 @@
    })(unit)
 };
 
-`counterMount = { Map(String, String)`params =>> CounterLiveState :
+`counterMount = { Map(String, String)`params =>> LiveMountResult :
   `initC = validateSignedInt(liveQueryUntrusted(params, "start", "0"), 0 - 1000000, 1000000) | (
     { : $ = Outcome.ok `n; n } ~
     { : 0 }
   );
-  @<CounterLiveState : count = initC; locked = Bool.false; syncNote = "Connected (%^secure BEAM/OTP + Wombat4)";>
+  `topic = validateIdent(liveQueryUntrusted(params, "room", "")) | (
+    { : $ = Outcome.ok `r; "counter:" + r.text } ~
+    { : "counter" }
+  );
+  `st = @<CounterLiveState : count = initC; locked = Bool.false; topic = topic; syncNote = "Connected (%^secure BEAM/OTP + Wombat4)";>;
+  liveMounted(st, [fxSubscribe(topic)])
 };
 
 `onInc = onClientEvent("inc", { CounterLiveState`s * LiveEvent _ =>> (CounterLiveState * List(LiveEffect)) :
   ({ : s.locked = Bool.true; (s, []) } ~
    { :
-     `nxt = @<CounterLiveState : count = s.count + 1; locked = s.locked; syncNote = "Updated locally";>;
-     (nxt, [fxBroadcast("counter", "updated", toString(nxt.count))])
+     `nxt = @<CounterLiveState : count = s.count + 1; locked = s.locked; topic = s.topic; syncNote = "Updated locally";>;
+     (nxt, [fxBroadcast(s.topic, "updated", toString(nxt.count))])
    })(unit)
 });
 
 `onDec = onClientEvent("dec", { CounterLiveState`s * LiveEvent _ =>> (CounterLiveState * List(LiveEffect)) :
   ({ : s.locked = Bool.true; (s, []) } ~
    { :
-     `nxt = @<CounterLiveState : count = s.count - 1; locked = s.locked; syncNote = "Updated locally";>;
-     (nxt, [fxBroadcast("counter", "updated", toString(nxt.count))])
+     `nxt = @<CounterLiveState : count = s.count - 1; locked = s.locked; topic = s.topic; syncNote = "Updated locally";>;
+     (nxt, [fxBroadcast(s.topic, "updated", toString(nxt.count))])
    })(unit)
 });
 
 `onToggleLock = onClientEvent("toggle_lock", { CounterLiveState`s * LiveEvent _ =>> (CounterLiveState * List(LiveEffect)) :
   `fl = ({ : s.locked = Bool.true; Bool.false } ~ { : Bool.true })(unit);
   `note = ({ : fl = Bool.true; "Locked" } ~ { : "Unlocked" })(unit);
-  (@<CounterLiveState : count = s.count; locked = fl; syncNote = note;>, [])
+  (@<CounterLiveState : count = s.count; locked = fl; topic = s.topic; syncNote = note;>, [])
 });
 
 `onReset = onClientEvent("reset", { CounterLiveState`s * LiveEvent _ =>> (CounterLiveState * List(LiveEffect)) :
   ({ : s.locked = Bool.true; (s, []) } ~
    { :
-     `nxt = @<CounterLiveState : count = 0; locked = Bool.false; syncNote = "Reset to 0";>;
-     (nxt, [fxBroadcast("counter", "updated", "0")])
+     `nxt = @<CounterLiveState : count = 0; locked = Bool.false; topic = s.topic; syncNote = "Reset to 0";>;
+     (nxt, [fxBroadcast(s.topic, "updated", "0")])
    })(unit)
 });
 
-# Server-only PubSub channel (cannot be forged by a browser WebSocket client!)
-`onPubSubSync = onPubSub("counter", "updated", { CounterLiveState`s * LiveEvent`ev =>> (CounterLiveState * List(LiveEffect)) :
-  `v = validateSignedInt(liveParamUntrusted(ev, "payload", ""), 0 - 1000000, 1000000) | (
-    { : $ = Outcome.ok `n; n } ~
-    { : s.count }
-  );
-  (@<CounterLiveState : count = v; locked = s.locked; syncNote = "Synced via BEAM PubSub";>, [])
+# Server-only topic-scoped PubSub channel (cannot be forged by a browser WebSocket client!)
+`onPubSubSync = onPubSubEvent("updated", { CounterLiveState`s * LiveEvent`ev =>> (CounterLiveState * List(LiveEffect)) :
+  ({ : liveParam(ev, "topic", "") ≠ s.topic; (s, []) } ~
+   { :
+     `v = validateSignedInt(liveParamUntrusted(ev, "payload", ""), 0 - 1000000, 1000000) | (
+       { : $ = Outcome.ok `n; n } ~
+       { : s.count }
+     );
+     (@<CounterLiveState : count = v; locked = s.locked; topic = s.topic; syncNote = "Synced via BEAM PubSub";>, [])
+   })(unit)
 });
 
 `counterHandle = (onInc + onDec + onToggleLock + onReset + onPubSubSync) ~ liveNoOp;

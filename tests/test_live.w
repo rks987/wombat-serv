@@ -93,9 +93,10 @@ checkRoundTrip(tBase, tTagSwap) = 1;
 `k2 = vKeyed("div", "k2", [], [vText("A")]);
 checkRoundTrip(k1, k2) = 1;
 
-# 2i. Text <-> Element swap at root
+# 2i. Text <-> Element swap at root & identical vRawHtml
 checkRoundTrip(vText("hi"), hSpan([], [vText("hi")])) = 1;
 checkRoundTrip(hSpan([], [vText("hi")]), vText("hi")) = 1;
+checkRoundTrip(vRawHtml("<b>same</b>"), vRawHtml("<b>same</b>")) = 0;
 
 # 2j. Combined complex transformation (attrs + nested text + child add/remove)
 `tComplex = hDiv([vAttr("id", "app"), vAttr("role", "main")], [
@@ -111,6 +112,46 @@ checkRoundTrip(hSpan([], [vText("hi")]), vText("hi")) = 1;
 (cLen >? 0) = Bool.true;
 `cBack = checkRoundTrip(tComplex, tBase);
 (cBack >? 0) = Bool.true;
+
+# 2k. Phase 2 Keyed Child Reconciliation (prepend, head-delete, move-to-front, complex shuffle)
+`makeKeyedList = { List(String)`ks ~>> VNode :
+  `cs = local List(Any) [];
+  for `k in ks do
+    cs := listAppend(cs.get, vKeyed("li", k, [], [vText("item-" + k)]))
+  od;
+  hUl([], cs.get)
+};
+
+`klBase = makeKeyedList(["k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9", "k10"]);
+# Prepend 1 item -> EXACTLY 1 `pInsertChild` patch (NOT 11 replacements!)
+`klPrepend = makeKeyedList(["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9", "k10"]);
+checkRoundTrip(klBase, klPrepend) = 1;
+
+# Delete first item -> EXACTLY 1 `pRemoveChild` patch (NOT 10 replacements!)
+`klDelHead = makeKeyedList(["k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9", "k10"]);
+checkRoundTrip(klBase, klDelHead) = 1;
+
+# Move last item to front -> EXACTLY 1 `pMoveChild` patch!
+`klMoveFront = makeKeyedList(["k10", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9"]);
+`mvPatches = vdomDiff(klBase, klMoveFront);
+mvPatches.length = 1;
+vnodeEq(vdomApply(klBase, mvPatches), klMoveFront) = Bool.true;
+`mvJson = vpatchesEncodeJson(mvPatches);
+strContains(mvJson, "\"op\":\"move\"") = Bool.true;
+strContains(mvJson, "\"f\":9") = Bool.true;
+strContains(mvJson, "\"t\":0") = Bool.true;
+
+# Mixed delete + reorder + insert + nested text edit -> exact round-trip!
+`klMixed = hUl([], [
+  vKeyed("li", "k8", [], [vText("EDITED-k8")]),
+  vKeyed("li", "k1", [], [vText("item-k1")]),
+  vKeyed("li", "knew", [], [vText("brand-new")]),
+  vKeyed("li", "k4", [], [vText("item-k4")])
+]);
+`mixLen = checkRoundTrip(klBase, klMixed);
+(mixLen >? 0) = Bool.true;
+`mixBack = checkRoundTrip(klMixed, klBase);
+(mixBack >? 0) = Bool.true;
 
 # --- 3. JSON Wire Encoding & Decoding ---
 

@@ -12,6 +12,7 @@
 `WasmCounterState = < :
   `count : Int;
   `locked : Bool;
+  `topic : String;
   `note : String;
 >;
 
@@ -29,40 +30,67 @@
    })(unit)
 };
 
-`wasmCounterMount = { Map(String, String)`params =>> WasmCounterState :
+`wasmCounterMount = { Map(String, String)`params =>> LiveMountResult :
   `initC = validateWasmStart(liveQueryUntrusted(params, "start", "0"), 0 - 1000000, 1000000) | (
     { : $ = Outcome.ok `n; n } ~
     { : 0 }
   );
-  @<WasmCounterState :
+  `topic = validateIdent(liveQueryUntrusted(params, "room", "")) | (
+    { : $ = Outcome.ok `r; "counter:" + r.text } ~
+    { : "counter:wasm" }
+  );
+  `st = @<WasmCounterState :
     count = initC;
     locked = Bool.false;
+    topic = topic;
     note = "Running pure %^secure Wombat4 inside WebAssembly (zero server round-trip!)";
-  >
+  >;
+  liveMounted(st, [fxSubscribe(topic)])
 };
 
 `wasmOnInc = onClientEvent("inc", { WasmCounterState`s * LiveEvent _ =>> (WasmCounterState * List(LiveEffect)) :
   ({ : s.locked = Bool.true; (s, []) } ~
-   { : (@<WasmCounterState : count = s.count + 1; locked = s.locked; note = "Incremented in WASM";>, []) })(unit)
+   { :
+     `nxt = @<WasmCounterState : count = s.count + 1; locked = s.locked; topic = s.topic; note = "Incremented in WASM";>;
+     (nxt, [fxBroadcast(s.topic, "updated", toString(nxt.count))])
+   })(unit)
 });
 
 `wasmOnDec = onClientEvent("dec", { WasmCounterState`s * LiveEvent _ =>> (WasmCounterState * List(LiveEffect)) :
   ({ : s.locked = Bool.true; (s, []) } ~
-   { : (@<WasmCounterState : count = s.count - 1; locked = s.locked; note = "Decremented in WASM";>, []) })(unit)
+   { :
+     `nxt = @<WasmCounterState : count = s.count - 1; locked = s.locked; topic = s.topic; note = "Decremented in WASM";>;
+     (nxt, [fxBroadcast(s.topic, "updated", toString(nxt.count))])
+   })(unit)
 });
 
 `wasmOnToggleLock = onClientEvent("toggle_lock", { WasmCounterState`s * LiveEvent _ =>> (WasmCounterState * List(LiveEffect)) :
   `fl = ({ : s.locked = Bool.true; Bool.false } ~ { : Bool.true })(unit);
   `msg = ({ : fl = Bool.true; "Locked in WASM" } ~ { : "Unlocked in WASM" })(unit);
-  (@<WasmCounterState : count = s.count; locked = fl; note = msg;>, [])
+  (@<WasmCounterState : count = s.count; locked = fl; topic = s.topic; note = msg;>, [])
 });
 
 `wasmOnReset = onClientEvent("reset", { WasmCounterState`s * LiveEvent _ =>> (WasmCounterState * List(LiveEffect)) :
   ({ : s.locked = Bool.true; (s, []) } ~
-   { : (@<WasmCounterState : count = 0; locked = Bool.false; note = "Reset to 0 in WASM";>, []) })(unit)
+   { :
+     `nxt = @<WasmCounterState : count = 0; locked = Bool.false; topic = s.topic; note = "Reset to 0 in WASM";>;
+     (nxt, [fxBroadcast(s.topic, "updated", "0")])
+   })(unit)
 });
 
-`wasmCounterHandle = (wasmOnInc + wasmOnDec + wasmOnToggleLock + wasmOnReset) ~ liveNoOp;
+# Hybrid WASM + BEAM `/live/relay` peer PubSub sync (server-channel `.server` info frame)
+`wasmOnPeerSync = onPubSubEvent("updated", { WasmCounterState`s * LiveEvent`ev =>> (WasmCounterState * List(LiveEffect)) :
+  ({ : liveParam(ev, "topic", "") ≠ s.topic; (s, []) } ~
+   { :
+     `v = validateWasmStart(liveParamUntrusted(ev, "payload", ""), 0 - 1000000, 1000000) | (
+       { : $ = Outcome.ok `n; n } ~
+       { : s.count }
+     );
+     (@<WasmCounterState : count = v; locked = s.locked; topic = s.topic; note = "Synced in WASM via BEAM Relay";>, [])
+   })(unit)
+});
+
+`wasmCounterHandle = (wasmOnInc + wasmOnDec + wasmOnToggleLock + wasmOnReset + wasmOnPeerSync) ~ liveNoOp;
 
 `wasmCounterRender = { WasmCounterState`s =>> VNode :
   `lockLabel = ({ : s.locked = Bool.true; "Unlock" } ~ { : "Lock" })(unit);

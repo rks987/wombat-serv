@@ -1,21 +1,21 @@
 #!/usr/bin/env elixir
-# Static HTTP server for the Emscripten WebAssembly LiveView browser demo.
+# Static HTTP server with gzip compression & ETag caching for the Emscripten WebAssembly LiveView demo.
 # Usage: elixir beam/wasm_demo_server.exs [--port 4000]
 
 defmodule WombatWasm.DemoServer do
   @routes %{
-    "/" => {"text/html; charset=utf-8", "client/wasm_demo.html"},
-    "/wombat_live.js" => {"application/javascript; charset=utf-8", "client/wombat_live.js"},
+    "/" => {"text/html; charset=utf-8", "client/wasm_demo.html", false},
+    "/wombat_live.js" => {"application/javascript; charset=utf-8", "client/wombat_live.js", true},
     "/wasm/counter_wasm.js" =>
-      {"application/javascript; charset=utf-8", "build/wasm/counter_wasm.js"},
-    "/wasm/counter_wasm.wasm" => {"application/wasm", "build/wasm/counter_wasm.wasm"}
+      {"application/javascript; charset=utf-8", "build/wasm/counter_wasm.js", true},
+    "/wasm/counter_wasm.wasm" => {"application/wasm", "build/wasm/counter_wasm.wasm", true}
   }
 
   def start(port) do
     {:ok, listen} =
-      :gen_tcp.listen(port, [:binary, packet: :raw, active: false, reuseaddr: true])
+      :gen_tcp.listen(port, [:binary, packet: :raw, active: false, reuseaddr: true, backlog: 256])
 
-    IO.puts("[WombatWasm] Browser demo listening on http://127.0.0.1:#{port}")
+    IO.puts("[WombatWasm] Browser demo listening on http://127.0.0.1:#{port} (gzip + ETag enabled)")
     accept_loop(listen)
   end
 
@@ -29,18 +29,8 @@ defmodule WombatWasm.DemoServer do
     try do
       case :gen_tcp.recv(sock, 0, 3000) do
         {:ok, req} ->
-          path = parse_path(req)
-          {status, content_type, body} = serve_route(path)
-
-          response =
-            "HTTP/1.1 #{status}\r\n" <>
-              "Content-Type: #{content_type}\r\n" <>
-              "Content-Length: #{byte_size(body)}\r\n" <>
-              "Cache-Control: no-store\r\n" <>
-              "Connection: close\r\n\r\n" <>
-              body
-
-          :gen_tcp.send(sock, response)
+          {path, headers} = parse_request(req)
+          send_route(sock, path, headers)
 
         _ ->
           :ok
@@ -50,32 +40,76 @@ defmodule WombatWasm.DemoServer do
     end
   end
 
-  defp parse_path(req) do
-    case String.split(req, "\r\n", parts: 2) do
-      [request_line | _] ->
-        case String.split(request_line, " ") do
-          [_method, target | _] -> target |> String.split("?", parts: 2) |> hd()
-          _ -> ""
+  defp parse_request(req) do
+    [head | _] = String.split(req, "\r\n\r\n", parts: 2)
+    [request_line | hdr_lines] = String.split(head, "\r\n")
+    path =
+      case String.split(request_line, " ") do
+        [_method, target | _] -> target |> String.split("?", parts: 2) |> hd()
+        _ -> ""
+      end
+    headers =
+      Enum.reduce(hdr_lines, %{}, fn line, acc ->
+        case String.split(line, ":", parts: 2) do
+          [k, v] -> Map.put(acc, String.downcase(String.trim(k)), String.trim(v))
+          _ -> acc
         end
-
-      _ ->
-        ""
-    end
+      end)
+    {path, headers}
   end
 
-  defp serve_route(path) do
+  defp send_route(sock, path, headers) do
     case Map.get(@routes, path) do
-      {ct, file_path} ->
+      {ct, file_path, cacheable} ->
         case File.read(file_path) do
-          {:ok, body} ->
-            {"200 OK", ct, body}
+          {:ok, raw} ->
+            etag = "\"" <> (:crypto.hash(:sha256, raw) |> Base.encode16(case: :lower) |> binary_part(0, 16)) <> "\""
+            cache_hdr = if cacheable, do: "public, max-age=3600", else: "no-store"
+
+            if Map.get(headers, "if-none-match") == etag do
+              resp =
+                "HTTP/1.1 304 Not Modified\r\n" <>
+                  "ETag: #{etag}\r\n" <>
+                  "Cache-Control: #{cache_hdr}\r\n" <>
+                  "Vary: Accept-Encoding\r\n" <>
+                  "Connection: close\r\n\r\n"
+              :gen_tcp.send(sock, resp)
+            else
+              accept_enc = Map.get(headers, "accept-encoding", "") |> String.downcase()
+              {body, enc_hdr} =
+                if String.contains?(accept_enc, "gzip") do
+                  {:zlib.gzip(raw), "Content-Encoding: gzip\r\n"}
+                else
+                  {raw, ""}
+                end
+
+              resp =
+                "HTTP/1.1 200 OK\r\n" <>
+                  "Content-Type: #{ct}\r\n" <>
+                  enc_hdr <>
+                  "Vary: Accept-Encoding\r\n" <>
+                  "ETag: #{etag}\r\n" <>
+                  "Cache-Control: #{cache_hdr}\r\n" <>
+                  "Content-Length: #{byte_size(body)}\r\n" <>
+                  "Connection: close\r\n\r\n" <>
+                  body
+              :gen_tcp.send(sock, resp)
+            end
 
           {:error, _} ->
-            {"404 Not Found", "text/plain; charset=utf-8", "Missing artifact: #{file_path}"}
+            body = "Missing artifact: #{file_path}"
+            :gen_tcp.send(
+              sock,
+              "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: #{byte_size(body)}\r\nConnection: close\r\n\r\n" <> body
+            )
         end
 
       nil ->
-        {"404 Not Found", "text/plain; charset=utf-8", "Not Found"}
+        body = "Not Found"
+        :gen_tcp.send(
+          sock,
+          "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: #{byte_size(body)}\r\nConnection: close\r\n\r\n" <> body
+        )
     end
   end
 end

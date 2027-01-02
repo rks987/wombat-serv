@@ -23,9 +23,14 @@
     (async function () {
       const qs = new URLSearchParams(window.location.search);
       const initParams = {};
-      qs.forEach((v, k) => { initParams[k] = v; });
+      qs.forEach((v, k) => { if (k !== "relay") initParams[k] = v; });
       const mod = await WombatCounterWasm();
-      window.WombatLive.connectWasm("wombat-live-root", mod, initParams);
+      const relayUrl = qs.get("relay");
+      if (relayUrl && (relayUrl.startsWith("ws://") || relayUrl.startsWith("wss://"))) {
+        window.WombatLive.connectHybrid("wombat-live-root", mod, initParams, relayUrl);
+      } else {
+        window.WombatLive.connectWasm("wombat-live-root", mod, initParams);
+      }
     })();
   </script>
 </body>

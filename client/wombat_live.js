@@ -1,7 +1,8 @@
 // client/wombat_live.js -- Hardened Zero-Dependency Wombat4 LiveView Browser Shim.
-// Supports BOTH:
-//   1. Server-driven LiveView over WebSocket (`WombatLive.connect`), and
-//   2. Client-side WebAssembly LiveView (`WombatLive.connectWasm`) compiled via Emscripten!
+// Supports THREE execution modes with the exact same pure Wombat4 VPatch engine:
+//   1. Server-driven LiveView over WebSocket (`WombatLive.connect`) w/ auto-reconnect & resync,
+//   2. Pure client-side WebAssembly LiveView (`WombatLive.connectWasm`) compiled via Emscripten,
+//   3. Hybrid WASM + lightweight BEAM PubSub Relay (`WombatLive.connectHybrid`) — 0 server VDOM RAM!
 //
 // Security hardening:
 //   - Rejects inline `on*` event attributes during DOM construction & patching.
@@ -90,11 +91,26 @@
     } else if (op.op === "rm") {
       const child = target.childNodes[op.i];
       if (child) target.removeChild(child);
+    } else if (op.op === "move") {
+      if (op.f === op.t) return;
+      const child = target.childNodes[op.f];
+      if (!child) return;
+      const refIdx = op.f < op.t ? op.t + 1 : op.t;
+      const ref = target.childNodes[refIdx] || null;
+      if (typeof target.moveBefore === "function") {
+        target.moveBefore(child, ref);
+      } else {
+        target.insertBefore(child, ref);
+      }
     }
   }
 
-  function applyFrame(root, msg) {
+  function applyFrame(root, msg, onEffect) {
     if (!msg || typeof msg !== "object") return;
+    if (msg.type === "resync" && typeof msg.body === "string") {
+      root.innerHTML = msg.body;
+      return;
+    }
     if (msg.type === "patch" && Array.isArray(msg.ops)) {
       for (let i = 0; i < msg.ops.length; i++) {
         applyOp(root, msg.ops[i]);
@@ -103,6 +119,8 @@
       for (let j = 0; j < fxs.length; j++) {
         if (fxs[j].kind === "redirect" && isSafeRedirectUrl(fxs[j].url)) {
           window.location.assign(fxs[j].url);
+        } else if (typeof onEffect === "function") {
+          onEffect(fxs[j]);
         }
       }
     }
@@ -150,31 +168,81 @@
     });
   }
 
-  function connect(rootId, wsUrl) {
+  function appendQueryParam(url, key, val) {
+    const sep = url.indexOf("?") >= 0 ? "&" : "?";
+    return url + sep + encodeURIComponent(key) + "=" + encodeURIComponent(val);
+  }
+
+  function connect(rootId, wsUrl, opts) {
     const root = document.getElementById(rootId || "wombat-live-root");
     if (!root) return null;
+    const options = opts || {};
+    const allowReconnect = options.reconnect !== false;
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const url = wsUrl || (proto + "//" + location.host + "/live/ws" + (location.search || ""));
-    const ws = new WebSocket(url);
+    const baseUrl = wsUrl || (proto + "//" + location.host + "/live/ws" + (location.search || ""));
+
+    let ws = null;
+    let closedByUser = false;
+    let backoffMs = 250;
+    let hasConnectedOnce = false;
+    let retryTimer = null;
+
+    function openSocket(isReconnect) {
+      root.setAttribute("data-w-status", isReconnect ? "reconnecting" : "connecting");
+      const url = isReconnect ? appendQueryParam(baseUrl, "resync", "1") : baseUrl;
+      ws = new WebSocket(url);
+
+      ws.onopen = function () {
+        backoffMs = 250;
+        hasConnectedOnce = true;
+        root.setAttribute("data-w-status", "connected");
+      };
+
+      ws.onmessage = function (ev) {
+        applyFrame(root, JSON.parse(ev.data));
+      };
+
+      ws.onclose = function () {
+        if (closedByUser || !allowReconnect) {
+          root.setAttribute("data-w-status", "closed");
+          return;
+        }
+        root.setAttribute("data-w-status", "reconnecting");
+        const delay = backoffMs;
+        backoffMs = Math.min(backoffMs * 2, 5000);
+        retryTimer = setTimeout(function () {
+          openSocket(hasConnectedOnce);
+        }, delay);
+      };
+    }
 
     function sendEvent(name, params) {
-      if (ws.readyState === WebSocket.OPEN) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: "event", name: name, params: params || {} }));
       }
     }
 
-    ws.onmessage = function (ev) {
-      applyFrame(root, JSON.parse(ev.data));
-    };
-
     bindDelegatedEvents(root, sendEvent);
-    return { ws: ws, sendEvent: sendEvent, applyOp: applyOp };
+    openSocket(false);
+
+    return {
+      get ws() { return ws; },
+      sendEvent: sendEvent,
+      applyOp: applyOp,
+      close: function () {
+        closedByUser = true;
+        if (retryTimer) clearTimeout(retryTimer);
+        if (ws) ws.close();
+      }
+    };
   }
 
   // Client-side WebAssembly LiveView transport (runs pure Wombat4 LiveApp in browser!)
-  function connectWasm(rootId, wasmModule, initialParams) {
+  function connectWasm(rootId, wasmModule, initialParams, opts) {
     const root = document.getElementById(rootId || "wombat-live-root");
     if (!root || !wasmModule) return null;
+    const options = opts || {};
+    const onEffect = typeof options.onEffect === "function" ? options.onEffect : null;
 
     const initJson = wasmModule.ccall(
       "w_wasm_live_init",
@@ -186,22 +254,116 @@
     if (mounted && typeof mounted.body === "string") {
       root.innerHTML = mounted.body;
     }
+    if (onEffect && mounted && Array.isArray(mounted.effects)) {
+      for (let i = 0; i < mounted.effects.length; i++) onEffect(mounted.effects[i]);
+    }
 
-    function sendEvent(name, params) {
-      const frame = JSON.stringify({ op: "event", name: name, params: params || {} });
-      const respJson = wasmModule.ccall("w_wasm_live_step", "string", ["string"], [frame]);
+    function stepRaw(frameObj) {
+      const respJson = wasmModule.ccall(
+        "w_wasm_live_step",
+        "string",
+        ["string"],
+        [JSON.stringify(frameObj)]
+      );
       const msg = JSON.parse(respJson);
-      applyFrame(root, msg);
+      applyFrame(root, msg, onEffect);
       return msg;
     }
 
+    function sendEvent(name, params) {
+      return stepRaw({ op: "event", name: name, params: params || {} });
+    }
+
+    function dispatchInfo(infoObj) {
+      return stepRaw(Object.assign({ op: "info" }, infoObj || {}));
+    }
+
     bindDelegatedEvents(root, sendEvent);
-    return { mounted: mounted, sendEvent: sendEvent, applyOp: applyOp };
+    return {
+      mounted: mounted,
+      sendEvent: sendEvent,
+      dispatchInfo: dispatchInfo,
+      applyOp: applyOp
+    };
+  }
+
+  // Hybrid WASM + lightweight BEAM PubSub Relay transport:
+  // Local clicks & VDOM diffing run at 0ms inside browser WASM (0 server worker RAM!),
+  // while `fxSubscribe` / `fxBroadcast` sync across tabs via BEAM's `/live/relay` Registry!
+  function connectHybrid(rootId, wasmModule, initialParams, relayWsUrl) {
+    const pendingSubs = new Set();
+    let ws = null;
+    let closedByUser = false;
+    let backoffMs = 250;
+    let handle = null;
+
+    function sendRelay(obj) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(obj));
+      }
+    }
+
+    function onEffect(fx) {
+      if (!fx || typeof fx !== "object") return;
+      if (fx.kind === "subscribe" && typeof fx.topic === "string") {
+        pendingSubs.add(fx.topic);
+        sendRelay({ type: "subscribe", topic: fx.topic });
+      } else if (fx.kind === "unsubscribe" && typeof fx.topic === "string") {
+        pendingSubs.delete(fx.topic);
+        sendRelay({ type: "unsubscribe", topic: fx.topic });
+      } else if (fx.kind === "broadcast" && typeof fx.topic === "string") {
+        sendRelay({
+          type: "broadcast",
+          topic: fx.topic,
+          event: fx.event || "",
+          payload: fx.payload || ""
+        });
+      }
+    }
+
+    handle = connectWasm(rootId, wasmModule, initialParams, { onEffect: onEffect });
+    if (!handle) return null;
+
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const url = relayWsUrl || (proto + "//" + location.host + "/live/relay");
+
+    function openRelay() {
+      ws = new WebSocket(url);
+      ws.onopen = function () {
+        backoffMs = 250;
+        pendingSubs.forEach(function (topic) {
+          sendRelay({ type: "subscribe", topic: topic });
+        });
+      };
+      ws.onmessage = function (ev) {
+        const msg = JSON.parse(ev.data);
+        if (msg && msg.kind === "pubsub") {
+          handle.dispatchInfo(msg);
+        }
+      };
+      ws.onclose = function () {
+        if (closedByUser) return;
+        const delay = backoffMs;
+        backoffMs = Math.min(backoffMs * 2, 5000);
+        setTimeout(openRelay, delay);
+      };
+    }
+
+    if (relayWsUrl !== null) openRelay();
+
+    return Object.assign({}, handle, {
+      get relayWs() { return ws; },
+      closeRelay: function () {
+        closedByUser = true;
+        if (ws) ws.close();
+      }
+    });
   }
 
   window.WombatLive = {
     connect: connect,
     connectWasm: connectWasm,
+    connectHybrid: connectHybrid,
     applyOp: applyOp,
     applyFrame: applyFrame,
     buildNode: buildNode,

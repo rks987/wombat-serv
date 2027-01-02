@@ -378,9 +378,72 @@ static void emit_pg_error(SBuf *out, const char *msg, bool rolled_back) {
     sbuf_putc(out, '}');
 }
 
+/* -------------------------------------------------------------------------
+ * Prepared Statement Cache (`PQprepare` / `PQexecPrepared`)
+ * ------------------------------------------------------------------------- */
+
+#define WPG_PREP_CAP 64
+
+typedef struct {
+    uint64_t hash;
+    char *sql;
+    int nparams;
+    char name[24];
+} PrepEntry;
+
+typedef struct {
+    PrepEntry entries[WPG_PREP_CAP];
+    size_t count;
+    uint64_t hits;
+    uint64_t misses;
+} PrepCache;
+
+static void prep_cache_init(PrepCache *pc) {
+    memset(pc, 0, sizeof(*pc));
+}
+
+static void prep_cache_free(PrepCache *pc) {
+    if (!pc) return;
+    for (size_t i = 0; i < pc->count; i++) {
+        free(pc->entries[i].sql);
+        pc->entries[i].sql = NULL;
+    }
+    pc->count = 0;
+}
+
+static uint64_t fnv1a_64(const char *s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= (uint64_t)(*p);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static bool has_ci_prefix_word(const char *s, const char *kw) {
+    size_t n = strlen(kw);
+    for (size_t i = 0; i < n; i++) {
+        if (!s[i] || tolower((unsigned char)s[i]) != kw[i]) return false;
+    }
+    char next = s[n];
+    return next == ' ' || next == '\t' || next == '\n' || next == '\r' || next == '(';
+}
+
+static bool is_cacheable_sql(const char *sql) {
+    if (!sql) return false;
+    if (strchr(sql, ';') != NULL) return false;
+    while (*sql && isspace((unsigned char)*sql)) sql++;
+    return has_ci_prefix_word(sql, "select")
+        || has_ci_prefix_word(sql, "insert")
+        || has_ci_prefix_word(sql, "update")
+        || has_ci_prefix_word(sql, "delete")
+        || has_ci_prefix_word(sql, "with");
+}
+
 /* Execute one parameterized SQL statement and append JSON object to `out`.
+ * Uses per-connection `PQprepare`/`PQexecPrepared` caching for single DML/SELECT statements.
  * Returns true on success, false on failure (in which case `err_out` receives error text). */
-static bool run_param_stmt(PGconn *conn, const char *sql, const JVal *params_arr, SBuf *out, char **err_out) {
+static bool run_param_stmt(PGconn *conn, PrepCache *pc, bool in_tx, const char *sql, const JVal *params_arr, SBuf *out, char **err_out) {
     int nparams = 0;
     const char **values = NULL;
     char **owned_strs = NULL;
@@ -409,7 +472,71 @@ static bool run_param_stmt(PGconn *conn, const char *sql, const JVal *params_arr
         }
     }
 
-    PGresult *res = PQexecParams(conn, sql, nparams, NULL, values, NULL, NULL, 0);
+    PGresult *res = NULL;
+    bool used_prepared = false;
+    if (pc && is_cacheable_sql(sql)) {
+        uint64_t h = fnv1a_64(sql);
+        const char *stmt_name = NULL;
+        for (size_t i = 0; i < pc->count; i++) {
+            if (pc->entries[i].hash == h && pc->entries[i].nparams == nparams
+                && strcmp(pc->entries[i].sql, sql) == 0) {
+                stmt_name = pc->entries[i].name;
+                pc->hits++;
+                break;
+            }
+        }
+        if (!stmt_name) {
+            if (pc->count >= WPG_PREP_CAP && !in_tx) {
+                PGresult *dr = PQexec(conn, "DEALLOCATE ALL");
+                if (dr) PQclear(dr);
+                prep_cache_free(pc);
+            }
+            if (pc->count < WPG_PREP_CAP) {
+                PrepEntry *slot = &pc->entries[pc->count];
+                snprintf(slot->name, sizeof(slot->name), "wpg_s_%zu", pc->count);
+                PGresult *pr = PQprepare(conn, slot->name, sql, nparams, NULL);
+                if (!pr || PQresultStatus(pr) != PGRES_COMMAND_OK) {
+                    const char *m = pr ? PQresultErrorMessage(pr) : PQerrorMessage(conn);
+                    *err_out = (char *)xmalloc(strlen(m) + 1);
+                    strcpy(*err_out, m);
+                    if (pr) PQclear(pr);
+                    if (owned_strs) {
+                        for (int i = 0; i < nparams; i++) free(owned_strs[i]);
+                        free(owned_strs);
+                    }
+                    free(values);
+                    return false;
+                }
+                PQclear(pr);
+                slot->hash = h;
+                slot->nparams = nparams;
+                slot->sql = (char *)xmalloc(strlen(sql) + 1);
+                strcpy(slot->sql, sql);
+                pc->count++;
+                pc->misses++;
+                stmt_name = slot->name;
+            }
+        }
+        if (stmt_name) {
+            res = PQexecPrepared(conn, stmt_name, nparams, values, NULL, NULL, 0);
+            used_prepared = true;
+            /* If schema changed beneath a cached plan (SQLSTATE 0A000), flush and retry once. */
+            if (res && PQresultStatus(res) == PGRES_FATAL_ERROR && !in_tx) {
+                const char *sqlstate = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+                if (sqlstate && strcmp(sqlstate, "0A000") == 0) {
+                    PQclear(res);
+                    PGresult *dr = PQexec(conn, "DEALLOCATE ALL");
+                    if (dr) PQclear(dr);
+                    prep_cache_free(pc);
+                    res = PQexecParams(conn, sql, nparams, NULL, values, NULL, NULL, 0);
+                }
+            }
+        }
+    }
+    if (!used_prepared) {
+        res = PQexecParams(conn, sql, nparams, NULL, values, NULL, NULL, 0);
+    }
+
     if (owned_strs) {
         for (int i = 0; i < nparams; i++) free(owned_strs[i]);
         free(owned_strs);
@@ -464,7 +591,7 @@ static bool run_param_stmt(PGconn *conn, const char *sql, const JVal *params_arr
     return true;
 }
 
-static bool handle_request(PGconn *conn, const char *line, size_t len, SBuf *out) {
+static bool handle_request(PGconn *conn, PrepCache *pc, const char *line, size_t len, SBuf *out) {
     JVal *req = jparse(line, len);
     if (!req || req->kind != J_OBJ) {
         jfree(req);
@@ -490,6 +617,18 @@ static bool handle_request(PGconn *conn, const char *line, size_t len, SBuf *out
         return true;
     }
 
+    if (strcmp(op, "stats") == 0) {
+        char buf[128];
+        snprintf(buf, sizeof(buf),
+                 "{\"ok\":true,\"prepared\":%zu,\"prepHits\":%llu,\"prepMisses\":%llu}",
+                 pc ? pc->count : (size_t)0,
+                 (unsigned long long)(pc ? pc->hits : 0ULL),
+                 (unsigned long long)(pc ? pc->misses : 0ULL));
+        sbuf_append(out, buf);
+        jfree(req);
+        return true;
+    }
+
     if (strcmp(op, "query") == 0) {
         const char *sql = jstr(jget(req, "sql"));
         if (!sql) {
@@ -498,7 +637,7 @@ static bool handle_request(PGconn *conn, const char *line, size_t len, SBuf *out
             return true;
         }
         char *err = NULL;
-        if (!run_param_stmt(conn, sql, jget(req, "params"), out, &err)) {
+        if (!run_param_stmt(conn, pc, false, sql, jget(req, "params"), out, &err)) {
             emit_pg_error(out, err, false);
             free(err);
         }
@@ -538,7 +677,7 @@ static bool handle_request(PGconn *conn, const char *line, size_t len, SBuf *out
                 break;
             }
             if (i > 0) sbuf_putc(&results, ',');
-            if (!run_param_stmt(conn, sql, jget(st, "params"), &results, &err)) {
+            if (!run_param_stmt(conn, pc, true, sql, jget(st, "params"), &results, &err)) {
                 failed = true;
                 break;
             }
@@ -755,12 +894,28 @@ int main(int argc, char **argv) {
     const char *listen_chs = NULL;
     const char *req_file = NULL;
     const char *out_file = NULL;
+    bool disable_prepare = false;
+    const char *env_noprep = getenv("WOMBAT_PG_NO_PREPARE");
+    if (env_noprep && (strcmp(env_noprep, "1") == 0 || strcmp(env_noprep, "true") == 0)) {
+        disable_prepare = true;
+    }
+    long stmt_timeout_ms = 10000;
+    const char *env_timeout = getenv("WOMBAT_PG_STATEMENT_TIMEOUT_MS");
+    if (env_timeout && env_timeout[0]) {
+        long parsed = strtol(env_timeout, NULL, 10);
+        if (parsed >= 0) stmt_timeout_ms = parsed;
+    }
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--dsn") == 0 && i + 1 < argc) dsn = argv[++i];
         else if (strcmp(argv[i], "--listen") == 0 && i + 1 < argc) listen_chs = argv[++i];
         else if (strcmp(argv[i], "--req-file") == 0 && i + 1 < argc) req_file = argv[++i];
         else if (strcmp(argv[i], "--out-file") == 0 && i + 1 < argc) out_file = argv[++i];
+        else if (strcmp(argv[i], "--no-prepare") == 0) disable_prepare = true;
+        else if (strcmp(argv[i], "--statement-timeout") == 0 && i + 1 < argc) {
+            long parsed = strtol(argv[++i], NULL, 10);
+            if (parsed >= 0) stmt_timeout_ms = parsed;
+        }
     }
 
     if (!dsn || !dsn[0]) {
@@ -786,6 +941,17 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (!listen_chs && stmt_timeout_ms > 0) {
+        char tsql[64];
+        snprintf(tsql, sizeof(tsql), "SET statement_timeout = %ld", stmt_timeout_ms);
+        PGresult *tr = PQexec(conn, tsql);
+        if (tr) PQclear(tr);
+    }
+
+    PrepCache prep_cache;
+    prep_cache_init(&prep_cache);
+    PrepCache *active_pc = disable_prepare ? NULL : &prep_cache;
+
     int rc = 0;
     if (listen_chs) {
         rc = run_listen_loop(conn, listen_chs);
@@ -797,7 +963,7 @@ int main(int argc, char **argv) {
         if (!rbuf) {
             emit_pg_error(&out, "cannot read req-file", false);
         } else {
-            (void)handle_request(conn, rbuf, rlen, &out);
+            (void)handle_request(conn, active_pc, rbuf, rlen, &out);
             free(rbuf);
         }
         sbuf_putc(&out, '\n');
@@ -825,7 +991,7 @@ int main(int argc, char **argv) {
             if (line.len == 0) continue;
             SBuf out;
             sbuf_init(&out);
-            bool keep = handle_request(conn, line.data, line.len, &out);
+            bool keep = handle_request(conn, active_pc, line.data, line.len, &out);
             sbuf_putc(&out, '\n');
             fwrite(out.data, 1, out.len, stdout);
             fflush(stdout);
@@ -835,6 +1001,7 @@ int main(int argc, char **argv) {
         sbuf_free(&line);
     }
 
+    prep_cache_free(&prep_cache);
     PQfinish(conn);
     return rc;
 }

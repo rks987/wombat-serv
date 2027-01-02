@@ -82,13 +82,14 @@ HTML trees are represented by the tagged sum type `VNode`:
   .pSetAttr -> VAttrChange,    # add or update attribute
   .pRemoveAttr -> VAttrRemove, # remove stale attribute
   .pInsertChild -> VInsertChild,
-  .pRemoveChild -> VRemoveChild
+  .pRemoveChild -> VRemoveChild,
+  .pMoveChild -> VMoveChild    # reorder keyed child (fromIdx -> toIdx)
 );
 ```
 
-- *Round-trip invariant:* Both `vdomDiff` and `vdomApply` are implemented purely (using private `local` accumulators promoted automatically from `~>>` to pure `=>>` by Local Effect Encapsulation) and satisfy the fundamental law verified across 10 DOM transforms in `tests/test_live.w`:
+- *Single-pass $O(N)$ diff & keyed child reconciliation:* `vdomDiff` walks old and new trees in one pass (skipping `Map` allocation on attribute-free elements and avoiding redundant top-down `vnodeEq` traversals). When sibling elements carry unique `VElemData.key` values (`vKeyed`), `vdomDiff` performs keyed reconciliation (emitting minimal `pRemoveChild`, `pMoveChild`, and `pInsertChild` ops — e.g., 1 patch for prepending, head-deleting, or moving an item to the front of a list) while `client/wombat_live.js` applies `"move"` via `moveBefore` (preserving DOM focus/state) with atomic `insertBefore` fallback.
+- *Round-trip invariant:* Both `vdomDiff` and `vdomApply` are implemented purely (using private `local` accumulators promoted automatically from `~>>` to pure `=>>` by Local Effect Encapsulation) and satisfy the fundamental law verified across unkeyed and keyed transforms in `tests/test_live.w`:
   $ forall "old", "new" : "VNode". quad "vnodeEq"("vdomApply"("old", "vdomDiff"("old", "new")), "new") = "Bool.true" $
-- *Index preservation:* Trailing child insertions emit left-to-right; trailing child removals emit right-to-left so indices remain exact during sequential application. Identical subtrees emit `[]` (zero wire traffic).
 
 == Pure State Machine, `+`/`~` Dispatch & Declarative Effects (`wlib/serv/live.wh`)
 
@@ -130,21 +131,22 @@ On the browser side, `client/wombat_live.js` (~120 lines of zero-dependency vani
 
 = BEAM/OTP Supervision & WebSocket Server (`beam/wombat_live_server.exs`)
 
-`beam/wombat_live_server.exs` runs directly on standard Elixir/OTP (verified on Elixir 1.20 / OTP 27 with built-in `JSON`, zero Hex packages) using a clean `:one_for_one` OTP supervision tree:
+`beam/wombat_live_server.exs` runs directly on standard Elixir/OTP (verified on Elixir 1.20 / OTP 27 with built-in `JSON`, zero Hex packages) using a high-concurrency `:one_for_one` OTP supervision tree:
 
 ```
 WombatLive.Supervisor (:one_for_one)
- ├── WombatLive.PubSub      (GenServer monitoring live WS sessions; cross-tab fanout)
- ├── WombatLive.PgWorker    (optional GenServer + persistent `wombat_pg` libpq Port)
- ├── WombatLive.PgListener  (optional GenServer + `wombat_pg --listen` poll() Port)
- ├── WombatLive.SSRWorker   (GenServer + auto-restarting Wombat4 Port for `GET /`)
- ├── WombatLive.SessionSup  (DynamicSupervisor; 1 isolated Session + Port per client)
- └── WombatLive.Acceptor    (Task owning `:gen_tcp.listen` + handoff to SessionSup)
+ ├── WombatLive.PubSub            (Partitioned Registry OR distributed OTP `:pg` across BEAM nodes)
+ ├── WombatLive.ClusterConnector  (optional peer auto-connect for `--cluster-peers`)
+ ├── WombatLive.WorkerShard / NIF (N multiplexed %^secure OS workers OR Zero-Pipe pinned-thread NIF)
+ ├── WombatLive.PgConn / PgPool   (:primary + optional :replica read/write split w/ PQprepare & coalescing)
+ ├── WombatLive.PgListener        (optional GenServer + `wombat_pg --listen` poll() Port)
+ ├── WombatLive.SessionSup        (DynamicSupervisor w/ max_children 503 backpressure)
+ └── WombatLive.Acceptor          (A concurrent `:gen_tcp.accept` tasks, backlog=1024)
 ```
 
-- *HTTP/1.1 & RFC 6455 WebSockets:* Serves `GET /` (SSR via `SSRWorker`, merging query parameters such as `/?start=10` and Postgres config into `mount`), `GET /wombat_live.js`, `GET /health`, and `GET /live/ws` (SHA-1 `Sec-WebSocket-Accept` handshake, masked frame decoding for 7/16/64-bit lengths, ping/pong, close).
-- *Fault isolation:* Each WebSocket tab runs in its own supervised `WombatLive.Session` process with its own isolated native Wombat4 OTP `Port`. A misbehaving or terminated worker affects only that single session; if `SSRWorker`, `PgWorker`, or `PgListener` ever exits, `WombatLive.Supervisor` restarts it automatically.
-- *Effect execution:* After pushing a `VPatch` frame to the client WebSocket, `Session` interprets returned `effects` — calling `WombatLive.PubSub.broadcast`, `Process.send_after`, `WombatLive.PgWorker.exec`, or `WombatLive.PgWorker.notify`.
+- *Multiplexed worker pool, Zero-Pipe NIF, hibernation & recycling:* `wlib/serv/transport.wh` maintains a `Map(String, LiveSession)` keyed by `"sid"` (`mount`/`event`/`info`/`render`/`close`/`stats`), routed lock-free via `:erlang.phash2(sid, N)` across either `N` persistent Wombat4 OS workers (`--worker`) or `N` pinned-thread in-process BEAM NIF shards (`--worker-nif`, `c_src/wombat_nif_live.c` + `makeMuxLiveHost`, preserving 100% thread-local Perceus slab reuse with non-blocking `enif_send` replies and zero OS pipes). Idle sessions evict their worker state & hibernate their BEAM GenServer (`--ws-hibernate-ms`), waking transparently with a `resync` frame; OS workers can also recycle automatically when `VmRSS` exceeds `--worker-max-rss-mb`.
+- *Multi-node BEAM `:pg` clustering & read/write PostgreSQL split:* Launching distributed BEAM nodes (`--sname`/`--name`, `--pubsub-backend pg`, `--cluster-peers`) enables transparent cross-node LiveView & `/live/relay` PubSub via OTP `:pg` process groups. `WombatLive.PgPool` executes WebSocket DB effects asynchronously off the `Session` process, splits read-only `fxPgQuery` reloads onto an optional `--pg-read-dsn` `:replica` pool (with single-flight coalescing preventing $N$-way DB storms), keeps writes/transactions/batches strictly ordered on `:primary`, caches prepared statements (`PQprepare`/`PQexecPrepared`, or `--pg-no-prepare` for legacy PgBouncer pools), and pairs with `deploy/pgbouncer.ini`.
+- *HTTP/1.1 keep-alive, gzip, hybrid WASM relay, Prometheus `/metrics` & edge proxies:* Serves `GET /` (pooled SSR), `GET /wombat_live.js` (pre-gzipped `:zlib.gzip/1`, `ETag` / `304`, HTTP/1.1 keep-alive), `GET /health`, `GET /stats`, `GET /metrics` (lock-free `:counters` Prometheus exposition with worker step latency histogram buckets, RSS, queue depth, PG wait/coalescing stats, and cluster node count), `GET /live/ws` (zero-decode fast path on `"effects":[]`, `Origin` checks, `:crypto.exor/2` unmasking, Ping/Pong idle reaping, token-bucket rate limiting, HMAC-SHA256 cookies, `?resync=1` reconnect), and `GET /live/relay` (hybrid WASM PubSub relay using 0 Wombat worker sessions), paired with `deploy/{Caddyfile,nginx.conf,pgbouncer.ini}`.
 
 = PostgreSQL Integration (`c_src/wombat_pg.c`, `wlib/serv/pg.wh`)
 

@@ -8,12 +8,13 @@ CORE_RT    ?= $(WOMBAT_DIR)/runtime
 EMSDK      ?= $(HOME)/emsdk
 EMCC       ?= $(shell command -v emcc 2>/dev/null || echo $(EMSDK)/upstream/emscripten/emcc)
 PORT       ?= 4000
+ERL_INC    := $(shell erl -noshell -eval 'io:format("~s/erts-~s/include", [code:root_dir(), erlang:system_info(version)]), halt().' 2>/dev/null)
 CC         ?= cc
 CFLAGS     ?= -std=c99 -O2 -Wall -Wextra -Werror
 
 SERV_HEADERS := wlib/serv.wh $(wildcard wlib/serv/*.wh)
 
-.PHONY: test verify-laws build-wasm-counter serve-wasm-demo serve-counter serve-checkout serve-todos-pg clean
+.PHONY: test verify-laws bench-scale bench-nif bench-relay build-nif-counter build-wasm-counter serve-wasm-demo serve-counter serve-counter-nif serve-checkout serve-todos-pg clean
 
 test:
 	WOMBAT_DIR="$(WOMBAT_DIR)" EMSDK="$(EMSDK)" ./tests/run_tests.sh
@@ -21,6 +22,18 @@ test:
 verify-laws:
 	$(WOMBAT_BIN) -I wlib verify-laws --secure $(CORE_WLIB) examples/checkout_laws
 	$(WOMBAT_BIN) -I wlib verify-laws --secure $(CORE_WLIB) examples/serv_core_laws
+
+bench-scale: build/counter_worker
+	@ulimit -n 65536 2>/dev/null || true; \
+	elixir tests/bench_scale.exs build/counter_worker $(or $(CLIENTS),500) $(or $(WORKERS),4) $(or $(EVENTS),4) $(or $(ROOMS),100)
+
+bench-nif: build-nif-counter
+	@ulimit -n 65536 2>/dev/null || true; \
+	elixir tests/bench_scale.exs --nif build/counter_nif.so $(or $(CLIENTS),2000) $(or $(WORKERS),4) $(or $(EVENTS),4) $(or $(ROOMS),400)
+
+bench-relay: build/counter_worker
+	@ulimit -n 65536 2>/dev/null || true; \
+	elixir tests/bench_scale.exs --relay build/counter_worker $(or $(CLIENTS),2000) $(or $(WORKERS),2) $(or $(EVENTS),10)
 
 build/wombat_pg: c_src/wombat_pg.c
 	@mkdir -p build
@@ -38,6 +51,19 @@ build/todos_pg_worker: examples/todos_pg_worker.w $(SERV_HEADERS)
 	@mkdir -p build
 	$(WOMBAT_BIN) -I wlib build-c --secure $(CORE_WLIB) $(CORE_RT) examples/todos_pg_worker.w $@
 
+build/counter_nif.c: examples/counter_nif.w $(SERV_HEADERS)
+	@mkdir -p build
+	$(WOMBAT_BIN) -I wlib emit-c --secure $(CORE_WLIB) examples/counter_nif.w $@
+
+build-nif-counter: build/counter_nif.so
+
+build/counter_nif.so: build/counter_nif.c c_src/wombat_nif_live.c $(CORE_RT)/wombat_rt.c
+	@mkdir -p build
+	$(CC) -std=c99 -O2 -fPIC -shared -pthread -Wall -Wextra -Werror \
+	  -DWOMBAT_NO_MAIN -I$(CORE_RT) -I"$(ERL_INC)" \
+	  build/counter_nif.c c_src/wombat_nif_live.c $(CORE_RT)/wombat_rt.c \
+	  -lm -o $@
+
 build/counter_wasm.c: examples/counter_wasm.w $(SERV_HEADERS)
 	@mkdir -p build
 	$(WOMBAT_BIN) -I wlib emit-c --secure $(CORE_WLIB) examples/counter_wasm.w $@
@@ -46,7 +72,7 @@ build-wasm-counter: build/wasm/counter_wasm.js
 
 build/wasm/counter_wasm.js: build/counter_wasm.c c_src/wombat_wasm_live.c $(CORE_RT)/wombat_rt.c
 	@mkdir -p build/wasm
-	$(EMCC) -std=c99 -O2 -Wall -Wextra -Werror \
+	$(EMCC) -std=c99 -Oz -Wall -Wextra -Werror \
 	  -DWOMBAT_NO_MAIN -DWOMBAT_EMBEDDED \
 	  -I$(CORE_RT) \
 	  build/counter_wasm.c c_src/wombat_wasm_live.c $(CORE_RT)/wombat_rt.c \
@@ -61,6 +87,9 @@ serve-wasm-demo: build-wasm-counter
 
 serve-counter: build/counter_worker
 	elixir beam/wombat_live_server.exs --worker build/counter_worker --port $(PORT)
+
+serve-counter-nif: build-nif-counter
+	elixir beam/wombat_live_server.exs --worker-nif build/counter_nif.so --port $(PORT)
 
 serve-checkout: build/checkout_worker
 	elixir beam/wombat_live_server.exs --worker build/checkout_worker --port $(PORT)

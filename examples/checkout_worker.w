@@ -21,15 +21,16 @@
   `orderId : String;
 >;
 
-`checkoutMount = { Map(String, String)`params =>> CheckoutState :
+`checkoutMount = { Map(String, String)`params =>> LiveMountResult :
   `authed = liveHasSessionClaim(params, "user");
-  @<CheckoutState :
+  `st = @<CheckoutState :
     phase = "cart";
     loggedIn = authed;
     items = 0;
     submissions = 0;
     orderId = "";
-  >
+  >;
+  liveMounted(st, [fxSubscribe("orders")])
 };
 
 `onAddItem = onClientEvent("add_item", { CheckoutState`s * LiveEvent _ =>> (CheckoutState * List(LiveEffect)) :

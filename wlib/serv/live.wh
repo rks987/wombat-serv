@@ -139,6 +139,8 @@
 `LiveEffect = DisjointUnion(
   .fxNone -> Unit,
   .fxBroadcast -> LiveBroadcast,
+  .fxSubscribe -> String,
+  .fxUnsubscribe -> String,
   .fxPushRedirect -> String,
   .fxSchedule -> LiveTimer,
   .fxSqlCmd -> LiveSqlCmd,
@@ -149,6 +151,14 @@
 
 `fxBroadcast = { String`topic * String`event * String`payload =>> LiveEffect :
   LiveEffect.fxBroadcast(@<LiveBroadcast : topic = topic; event = event; payload = payload;>)
+};
+
+`fxSubscribe = { String`topic =>> LiveEffect :
+  LiveEffect.fxSubscribe(topic)
+};
+
+`fxUnsubscribe = { String`topic =>> LiveEffect :
+  LiveEffect.fxUnsubscribe(topic)
 };
 
 `fxRedirect = { String`url =>> LiveEffect :
@@ -236,6 +246,17 @@
 
 `onPubSub = { String`topic * String`evName * Any`handler =>> Any :
   onServerEvent("__pubsub:" + topic + ":" + evName, handler)
+};
+
+# Matches any server-originated PubSub event with given `evName` (handler may check `liveParam(ev, "topic", "")`)
+`onPubSubEvent = { String`evName * Any`handler =>> Any :
+  { Any`pair =>[' fails(EventDispatchFault) ] (Any * List(LiveEffect)) :
+    (`st, `ev) = pair;
+    ev.source = .server;
+    startsWith(ev.name, "__pubsub:") = Bool.true;
+    liveParam(ev, "event", "") = evName;
+    handler(st, ev)
+  }
 };
 
 `onTimer = { String`evName * Any`handler =>> Any :
@@ -390,6 +411,18 @@
         ("topic", JsonVal.jStr(b.topic)),
         ("event", JsonVal.jStr(b.event)),
         ("payload", JsonVal.jStr(b.payload))
+      ])
+    } ~
+    { : $ = LiveEffect.fxSubscribe `topic;
+      jObjPairs([
+        ("kind", JsonVal.jStr("subscribe")),
+        ("topic", JsonVal.jStr(topic))
+      ])
+    } ~
+    { : $ = LiveEffect.fxUnsubscribe `topic;
+      jObjPairs([
+        ("kind", JsonVal.jStr("unsubscribe")),
+        ("topic", JsonVal.jStr(topic))
       ])
     } ~
     { : $ = LiveEffect.fxPushRedirect `url;

@@ -92,6 +92,26 @@ defmodule PgWsClient do
     end
   end
 
+  def http_get_json(port, path) do
+    raw = http_get(port, path)
+    [_head, body] = String.split(raw, "\r\n\r\n", parts: 2)
+    JSON.decode!(body)
+  end
+
+  def wait_worker_sessions_zero(port, attempts \\ 30) do
+    st = http_get_json(port, "/stats")
+    if st["workers"]["sessions"] == 0 do
+      :ok
+    else
+      if attempts > 1 do
+        Process.sleep(50)
+        wait_worker_sessions_zero(port, attempts - 1)
+      else
+        raise "Expected 0 worker sessions after disconnect, got: #{inspect(st)}"
+      end
+    end
+  end
+
   def wait_listening(port, attempts \\ 40) do
     case :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false], 200) do
       {:ok, s} -> :gen_tcp.close(s); :ok
@@ -118,8 +138,12 @@ srv =
       server_script,
       "--worker", worker_bin,
       "--port", Integer.to_string(tcp_port),
+      "--workers", "2",
       "--pg-bin", pg_bin,
       "--pg-dsn", pg_dsn,
+      "--pg-pool-size", "2",
+      "--pg-read-dsn", pg_dsn,
+      "--pg-read-pool-size", "2",
       "--pg-listen", "wombat_todos"
     ]
   ])
@@ -158,19 +182,50 @@ try do
   html_still = PgWsClient.http_get(tcp_port, "/")
   true = String.contains?(html_still, "1 item(s)")
 
-  # 7. External out-of-band PostgreSQL INSERT + NOTIFY (via psql!) -> live browser tabs patch automatically!
+  # 7. Open 6 more live tabs (8 total across 2 workers + 4 pooled PG conns!) and trigger external psql NOTIFY
+  extra_tabs = for _ <- 1..6, do: PgWsClient.ws_connect(tcp_port)
+  all_tabs = [tab1, tab2 | extra_tabs]
+
   {_, 0} =
     System.cmd("psql", [
       pg_dsn,
       "-c",
       "INSERT INTO todos(title) VALUES ('Inserted via psql'); SELECT pg_notify('wombat_todos', 'external_psql');"
     ])
-  _t1_ext = PgWsClient.recv_until_contains(tab1, "Inserted via psql")
-  _t2_ext = PgWsClient.recv_until_contains(tab2, "Inserted via psql")
+  for t <- all_tabs do
+    _ = PgWsClient.recv_until_contains(t, "Inserted via psql")
+  end
 
-  :gen_tcp.close(tab1)
-  :gen_tcp.close(tab2)
-  IO.puts("[pg-live-ws] Full-Stack %^secure Zero-Authority Wombat4 + BEAM/OTP + PostgreSQL 18 LISTEN/NOTIFY OK")
+  # Trigger a second NOTIFY wave so replica connections hit cached prepared statements!
+  {_, 0} = System.cmd("psql", [pg_dsn, "-c", "SELECT pg_notify('wombat_todos', 'wave2');"])
+  for t <- all_tabs do
+    _ = PgWsClient.recv_until_contains(t, "wave2")
+  end
+
+  # 8. Verify pooled worker/PG primary+replica split, prepared-statement hits, coalescing & Prometheus /metrics!
+  st_live = PgWsClient.http_get_json(tcp_port, "/stats")
+  2 = st_live["workers"]["poolSize"]
+  8 = st_live["workers"]["sessions"]
+  2 = st_live["pg"]["poolSize"]
+  "primary" = st_live["pg"]["role"]
+  true = st_live["pg"]["txs"] > 0
+  true = st_live["pg"]["batches"] > 0
+  2 = st_live["pgReplica"]["poolSize"]
+  "replica" = st_live["pgReplica"]["role"]
+  true = st_live["pgReplica"]["queries"] >= 16
+  true = (st_live["pg"]["prepHits"] + st_live["pgReplica"]["prepHits"]) > 0
+
+  metrics_raw = PgWsClient.http_get(tcp_port, "/metrics")
+  true = String.contains?(metrics_raw, "wombat_pg_batches_total{role=\"primary\"}")
+  true = String.contains?(metrics_raw, "wombat_pg_queries_total{role=\"replica\"}")
+  true = String.contains?(metrics_raw, "wombat_pg_wait_ms_total{role=\"replica\"}")
+
+  for t <- all_tabs, do: :gen_tcp.close(t)
+  PgWsClient.wait_worker_sessions_zero(tcp_port)
+  IO.puts(
+    "[pg-live-ws] Full-Stack %^secure Zero-Authority Wombat4 + BEAM/OTP + PostgreSQL 18 LISTEN/NOTIFY + Read/Write Split OK " <>
+      "(8 tabs / 2 workers / 2 primary + 2 replica conns, prepHits=#{st_live["pg"]["prepHits"] + st_live["pgReplica"]["prepHits"]}, coalesced=#{st_live["pgReplica"]["coalesced"]})"
+  )
 after
   if Port.info(srv) != nil do
     case Port.info(srv, :os_pid) do

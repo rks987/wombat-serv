@@ -1,0 +1,28 @@
+# deploy/Caddyfile -- Production Reverse Proxy for wombat-serv
+# Provides automatic TLS 1.3, HTTP/2 & HTTP/3, Zstd + Brotli + Gzip compression,
+# WebSocket proxying (`/live/ws`, `/live/relay`), and immutable static asset caching.
+#
+# Usage:
+#   caddy run --config deploy/Caddyfile
+
+{$WOMBAT_DOMAIN:localhost} {
+    encode zstd gzip
+
+    header {
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "SAMEORIGIN"
+        Referrer-Policy "strict-origin-when-cross-origin"
+    }
+
+    @static path /wombat_live.js /wasm/*
+    header @static Cache-Control "public, max-age=3600, stale-while-revalidate=86400"
+
+    # WebSockets (LiveView + Hybrid WASM PubSub Relay) and SSR
+    reverse_proxy {$WOMBAT_UPSTREAM:127.0.0.1:4000} {
+        flush_interval -1
+        transport http {
+            keepalive 90s
+            keepalive_idle_conns 256
+        }
+    }
+}

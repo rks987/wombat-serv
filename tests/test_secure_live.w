@@ -142,6 +142,46 @@
   );
   isRb = Bool.true;
 
+  # --- 5. Multiplexed Multi-Session `PortCap` Replay & `fxSubscribe`/`fxUnsubscribe` ---
+  `subJson = jsonEncode(liveEffectToJson(fxSubscribe("room:alpha")));
+  strContains(subJson, "\"kind\":\"subscribe\"") = Bool.true;
+  strContains(subJson, "\"topic\":\"room:alpha\"") = Bool.true;
+  `unsubJson = jsonEncode(liveEffectToJson(fxUnsubscribe("room:alpha")));
+  strContains(unsubJson, "\"kind\":\"unsubscribe\"") = Bool.true;
+
+  `muxLines = [
+    "{\"op\":\"mount\",\"sid\":\"alice\",\"params\":{\"start\":\"10\"},\"session\":{\"user\":\"alice\"}}",
+    "{\"op\":\"mount\",\"sid\":\"bob\",\"params\":{\"start\":\"20\"},\"session\":{\"user\":\"bob\"}}",
+    "{\"op\":\"stats\"}",
+    "{\"op\":\"event\",\"sid\":\"alice\",\"name\":\"inc\",\"params\":{}}",
+    "{\"op\":\"event\",\"sid\":\"bob\",\"name\":\"inc\",\"params\":{}}",
+    "{\"op\":\"close\",\"sid\":\"alice\"}",
+    "{\"op\":\"stats\"}",
+    "{\"op\":\"event\",\"sid\":\"alice\",\"name\":\"inc\",\"params\":{}}",
+    "{\"op\":\"close\",\"sid\":\"bob\"}",
+    "{\"op\":\"stats\"}",
+    "{\"op\":\"quit\"}"
+  ];
+  `muxPort = simPortCap(muxLines);
+  `muxRes = liveServePortBounded(30, SecTestApp, muxPort);
+  outcomeIsOk(muxRes) = Bool.true;
+  `muxOuts = simStdoutLines(muxPort.stdout);
+  muxOuts.length = 11;
+
+  # Frame 2: 2 isolated sessions mounted inside 1 worker
+  strContains(muxOuts.at(2), "\"sessions\":2") = Bool.true;
+  # Frame 3: alice 10 -> 11; Frame 4: bob 20 -> 21 (strictly isolated!)
+  strContains(muxOuts.at(3), "\"v\":\"11\"") = Bool.true;
+  strContains(muxOuts.at(4), "\"v\":\"21\"") = Bool.true;
+  # Frame 5: alice closed; Frame 6: 1 session remaining; Frame 7: event on closed sid rejected
+  strContains(muxOuts.at(5), "\"closed\"") = Bool.true;
+  strContains(muxOuts.at(6), "\"sessions\":1") = Bool.true;
+  strContains(muxOuts.at(7), "unknown session") = Bool.true;
+  # Frame 8: bob closed; Frame 9: 0 sessions remaining (zero leaks!)
+  strContains(muxOuts.at(8), "\"closed\"") = Bool.true;
+  strContains(muxOuts.at(9), "\"sessions\":0") = Bool.true;
+  strContains(muxOuts.at(10), "\"bye\"") = Bool.true;
+
   stdoutWriteLine(out, "[test_secure_live] ALL %^secure LIVEVIEW & PORTCAP CHECKS PASSED");
   unit
 };

@@ -48,40 +48,93 @@
   `idx : Nat;
 >;
 
+`VMoveChild = < :
+  `path : List(Nat);
+  `fromIdx : Nat;
+  `toIdx : Nat;
+>;
+
 `VPatch = DisjointUnion(
   .pReplace -> VNodeAt,
   .pSetText -> VTextAt,
   .pSetAttr -> VAttrChange,
   .pRemoveAttr -> VAttrRemove,
   .pInsertChild -> VInsertChild,
-  .pRemoveChild -> VRemoveChild
+  .pRemoveChild -> VRemoveChild,
+  .pMoveChild -> VMoveChild
 );
 
-# --- Pure Tree Diff (`vdomDiff : VNode * VNode ~>> List(VPatch)`) ---
+# --- Keyed Child Helpers & Single-Pass O(N) Tree Diff (`vdomDiff : VNode * VNode ~>> List(VPatch)`) ---
+
+`vnodeChildKey = { VNode`n =>> String :
+  n | (
+    { : $ = VNode.vElem `el; el.key } ~
+    { : "" }
+  )
+};
+
+`vchildrenUniqueKeys = { List(Any)`cs ~>> Bool :
+  ({ : cs.length = 0; Bool.false } ~
+   { :
+     `seen = local(Map(String, Bool), emptyMap);
+     `ok = local(Bool, Bool.true);
+     for `c in cs do
+       ({ : ok.get = Bool.false; unit } ~
+        { :
+          `k = vnodeChildKey(c);
+          ({ : k.length = 0; ok := Bool.false } ~
+           { : seen.get.has(k) = Bool.true; ok := Bool.false } ~
+           { : seen := seen.get.put(k, Bool.true) })(unit)
+        })(unit)
+     od;
+     ok.get
+   })(unit)
+};
+
+`listInsertAt = { List(Any)`xs * Nat`idx * Any`item ~>> List(Any) :
+  `pre = listSlice(xs, 0, idx);
+  `post = listSlice(xs, idx, xs.length);
+  listConcat(listAppend(pre, item), post)
+};
+
+`listRemoveAt = { List(Any)`xs * Nat`idx ~>> List(Any) :
+  `pre = listSlice(xs, 0, idx);
+  `post = listSlice(xs, idx + 1, xs.length);
+  listConcat(pre, post)
+};
 
 `vdomDiffAt = { List(Nat)`path * VNode`oldN * VNode`newN ~>> List(VPatch) :
-  ({ : vnodeEq(oldN, newN) = Bool.true; [] } ~
-   { :
-     oldN | (
-       { : $ = VNode.vText `ot;
-         newN | (
-           { : $ = VNode.vText `nt;
-             ({ : ot = nt; [] } ~
-              { : [VPatch.pSetText(@<VTextAt : path = path; text = nt;>)] })(unit)
+  oldN | (
+    { : $ = VNode.vText `ot;
+      newN | (
+        { : $ = VNode.vText `nt;
+          ({ : ot = nt; [] } ~
+           { : [VPatch.pSetText(@<VTextAt : path = path; text = nt;>)] })(unit)
+        } ~
+        { : [VPatch.pReplace(@<VNodeAt : path = path; node = newN;>)] }
+      )
+    } ~
+    { : $ = VNode.vRawHtml `oraw;
+      newN | (
+        { : $ = VNode.vRawHtml `nraw;
+          ({ : oraw = nraw; [] } ~
+           { : [VPatch.pReplace(@<VNodeAt : path = path; node = newN;>)] })(unit)
+        } ~
+        { : [VPatch.pReplace(@<VNodeAt : path = path; node = newN;>)] }
+      )
+    } ~
+    { : $ = VNode.vElem `oe;
+      newN | (
+        { : $ = VNode.vElem `ne;
+          ({ : ({ : oe.tag ≠ ne.tag; Bool.true } ~ { : oe.key ≠ ne.key; Bool.true } ~ { : Bool.false })(unit) = Bool.true;
+             [VPatch.pReplace(@<VNodeAt : path = path; node = newN;>)]
            } ~
-           { : [VPatch.pReplace(@<VNodeAt : path = path; node = newN;>)] }
-         )
-       } ~
-       { : $ = VNode.vElem `oe;
-         newN | (
-           { : $ = VNode.vElem `ne;
-             ({ : ({ : oe.tag ≠ ne.tag; Bool.true } ~ { : oe.key ≠ ne.key; Bool.true } ~ { : Bool.false })(unit) = Bool.true;
-                [VPatch.pReplace(@<VNodeAt : path = path; node = newN;>)]
-              } ~
-              { :
-                `patches = local List(VPatch) [];
+           { :
+             `patches = local List(VPatch) [];
 
-                # 1. Diff attributes (preserve deterministic order of `new` then removals from `old`)
+             # 1. Diff attributes (skip Map allocation completely when both are empty!)
+             ({ : oe.attrs.length = 0; ne.attrs.length = 0; unit } ~
+              { :
                 `oldMap = vattrsToMap(oe.attrs);
                 `newMap = vattrsToMap(ne.attrs);
                 for `na in ne.attrs do
@@ -101,17 +154,109 @@
                      )
                    } ~ { : unit })(unit)
                 od;
+                unit
+              })(unit);
 
-                # 2. Diff common child prefix recursively
-                `oldLen = oe.children.length;
-                `newLen = ne.children.length;
+             # 2. Diff children: keyed reconciliation when all old & new children have unique keys,
+             #    otherwise single-pass index diffing.
+             `oldCh = oe.children;
+             `newCh = ne.children;
+             ({ : vchildrenUniqueKeys(oldCh) = Bool.true; vchildrenUniqueKeys(newCh) = Bool.true;
+                `newKeyMap = local(Map(String, Bool), emptyMap);
+                for `nc in newCh do
+                  newKeyMap := newKeyMap.get.put(vnodeChildKey(nc), Bool.true)
+                od;
+                `cur = local(List(Any), oldCh);
+
+                # Pass A: remove deleted keys right-to-left so indices stay exact
+                `r = local(Nat, cur.get.length);
+                `kRemLoop = { :
+                  ({ : r.get = 0; unit } ~
+                   { :
+                     `idx = r.get - 1;
+                     `ck = vnodeChildKey(cur.get.at(idx));
+                     ({ : newKeyMap.get.has(ck) = Bool.false;
+                        patches := listAppend(
+                          patches.get,
+                          VPatch.pRemoveChild(@<VRemoveChild : path = path; idx = idx;>)
+                        );
+                        cur := listRemoveAt(cur.get, idx)
+                      } ~ { : unit })(unit);
+                     r := idx;
+                     kRemLoop()
+                   })(unit)
+                };
+                kRemLoop();
+
+                # Pass B: align remaining keys (move / insert) left-to-right and diff subtrees
+                `ti = local Nat 0;
+                `nLen = newCh.length;
+                `alignLoop = { :
+                  ({ : ti.get >= nLen; unit } ~
+                   { :
+                     `t = ti.get;
+                     `newNode = newCh.at(t);
+                     `nk = vnodeChildKey(newNode);
+                     `curList = cur.get;
+                     ({ : t < curList.length; vnodeChildKey(curList.at(t)) = nk;
+                        `sub = vdomDiffAt(listAppend(path, t), curList.at(t), newNode);
+                        for `sp in sub do patches := listAppend(patches.get, sp) od;
+                        unit
+                      } ~
+                      { :
+                        `foundFlag = local(Bool, Bool.false);
+                        `foundIdx = local Nat 0;
+                        `fi = local(Nat, t);
+                        `findLoop = { :
+                          ({ : foundFlag.get = Bool.true; unit } ~
+                           { : fi.get >= curList.length; unit } ~
+                           { :
+                             ({ : vnodeChildKey(curList.at(fi.get)) = nk;
+                                foundFlag := Bool.true;
+                                foundIdx := fi.get
+                              } ~ { : unit })(unit);
+                             fi +:= 1;
+                             findLoop()
+                           })(unit)
+                        };
+                        findLoop();
+                        ({ : foundFlag.get = Bool.true;
+                           `srcIdx = foundIdx.get;
+                           `movedNode = curList.at(srcIdx);
+                           patches := listAppend(
+                             patches.get,
+                             VPatch.pMoveChild(@<VMoveChild : path = path; fromIdx = srcIdx; toIdx = t;>)
+                           );
+                           cur := listInsertAt(listRemoveAt(curList, srcIdx), t, movedNode);
+                           `sub = vdomDiffAt(listAppend(path, t), movedNode, newNode);
+                           for `sp in sub do patches := listAppend(patches.get, sp) od;
+                           unit
+                         } ~
+                         { :
+                           patches := listAppend(
+                             patches.get,
+                             VPatch.pInsertChild(@<VInsertChild : path = path; idx = t; node = newNode;>)
+                           );
+                           cur := listInsertAt(curList, t, newNode);
+                           unit
+                         })(unit)
+                      })(unit);
+                     ti +:= 1;
+                     alignLoop()
+                   })(unit)
+                };
+                alignLoop()
+              } ~
+              { :
+                `oldLen = oldCh.length;
+                `newLen = newCh.length;
                 `common = ({ : oldLen <= newLen; oldLen } ~ { : newLen })(unit);
                 `i = local Nat 0;
                 `cLoop = { :
                   ({ : i.get >= common; unit } ~
                    { :
                      `ci = i.get;
-                     `sub = vdomDiffAt(listAppend(path, ci), oe.children.at(ci), ne.children.at(ci));
+                     `sub = vdomDiffAt(listAppend(path, ci), oldCh.at(ci), newCh.at(ci));
                      for `sp in sub do
                        patches := listAppend(patches.get, sp)
                      od;
@@ -121,7 +266,7 @@
                 };
                 cLoop();
 
-                # 3. Append trailing inserted children (left-to-right)
+                # Append trailing inserted children (left-to-right)
                 ({ : newLen > oldLen;
                    `j = local(Nat, oldLen);
                    `insLoop = { :
@@ -130,7 +275,7 @@
                         `cj = j.get;
                         patches := listAppend(
                           patches.get,
-                          VPatch.pInsertChild(@<VInsertChild : path = path; idx = cj; node = ne.children.at(cj);>)
+                          VPatch.pInsertChild(@<VInsertChild : path = path; idx = cj; node = newCh.at(cj);>)
                         );
                         j +:= 1;
                         insLoop()
@@ -139,7 +284,7 @@
                    insLoop()
                  } ~ { : unit })(unit);
 
-                # 4. Remove trailing extra children (right-to-left so indices stay exact!)
+                # Remove trailing extra children (right-to-left so indices stay exact!)
                 ({ : oldLen > newLen;
                    `k = local(Nat, oldLen);
                    `remLoop = { :
@@ -155,17 +300,17 @@
                       })(unit)
                    };
                    remLoop()
-                 } ~ { : unit })(unit);
+                 } ~ { : unit })(unit)
+              })(unit);
 
-                patches.get
-              })(unit)
-           } ~
-           { : [VPatch.pReplace(@<VNodeAt : path = path; node = newN;>)] }
-         )
-       } ~
-       { : [VPatch.pReplace(@<VNodeAt : path = path; node = newN;>)] }
-     )
-   })(unit)
+             patches.get
+           })(unit)
+        } ~
+        { : [VPatch.pReplace(@<VNodeAt : path = path; node = newN;>)] }
+      )
+    } ~
+    { : [VPatch.pReplace(@<VNodeAt : path = path; node = newN;>)] }
+  )
 };
 
 `vdomDiff = { VNode`oldN * VNode`newN ~>> List(VPatch) :
@@ -194,18 +339,6 @@
     ({ : a.name = name; unit } ~ { : out := listAppend(out.get, a) })(unit)
   od;
   out.get
-};
-
-`listInsertAt = { List(Any)`xs * Nat`idx * Any`item ~>> List(Any) :
-  `pre = listSlice(xs, 0, idx);
-  `post = listSlice(xs, idx, xs.length);
-  listConcat(listAppend(pre, item), post)
-};
-
-`listRemoveAt = { List(Any)`xs * Nat`idx ~>> List(Any) :
-  `pre = listSlice(xs, 0, idx);
-  `post = listSlice(xs, idx + 1, xs.length);
-  listConcat(pre, post)
 };
 
 `vdomUpdateAt = { VNode`root * List(Nat)`path * Nat`depth * (VNode =>> VNode)`fn ~>> VNode :
@@ -263,6 +396,17 @@
         n | (
           { : $ = VNode.vElem `el;
             VNode.vElem(@<VElemData : tag = el.tag; key = el.key; attrs = el.attrs; children = listRemoveAt(el.children, d.idx);>)
+          } ~ { : n }
+        )
+      })
+    } ~
+    { : $ = VPatch.pMoveChild `d;
+      vdomUpdateAt(root, d.path, 0, { VNode`n =>> VNode :
+        n | (
+          { : $ = VNode.vElem `el;
+            `moved = el.children.at(d.fromIdx);
+            `without = listRemoveAt(el.children, d.fromIdx);
+            VNode.vElem(@<VElemData : tag = el.tag; key = el.key; attrs = el.attrs; children = listInsertAt(without, d.toIdx, moved);>)
           } ~ { : n }
         )
       })
@@ -333,6 +477,14 @@
         ("op", JsonVal.jStr("rm")),
         ("p", pathToJson(d.path)),
         ("i", JsonVal.jInt(d.idx))
+      ])
+    } ~
+    { : $ = VPatch.pMoveChild `d;
+      jObjPairs([
+        ("op", JsonVal.jStr("move")),
+        ("p", pathToJson(d.path)),
+        ("f", JsonVal.jInt(d.fromIdx)),
+        ("t", JsonVal.jInt(d.toIdx))
       ])
     } ~
     { : jNullVal }

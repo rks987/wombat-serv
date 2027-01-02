@@ -54,7 +54,7 @@ assert_contains() {
 }
 
 echo "=== 1. Static Check (%^secure Mode, Topos Types, Memory, Totality, Effect Promotion) ==="
-for f in wlib/serv/core.wh wlib/serv/secure.wh tests/test_secure_live.w examples/counter_worker.w examples/checkout_worker.w examples/todos_pg_worker.w examples/secure_auth_live.w examples/counter_wasm.w; do
+for f in wlib/serv/core.wh wlib/serv/secure.wh tests/test_secure_live.w examples/counter_worker.w examples/checkout_worker.w examples/todos_pg_worker.w examples/secure_auth_live.w examples/counter_wasm.w examples/counter_nif.w; do
   if out="$("$BIN" -I "$SERV_WLIB" check --secure "$CORE_WLIB" "$f" 2>&1)"; then
     assert_contains "check --secure $f" "$out" "secure-mode"
   else
@@ -124,7 +124,7 @@ else
 fi
 
 echo "=== 2. Precedence & Bracketing Linter (0 warnings) ==="
-for f in wlib/serv/core.wh wlib/serv/secure.wh tests/test_live.w tests/test_secure_live.w tests/test_pg.w examples/counter_live.w examples/checkout_live.w examples/live_tla.w examples/counter_worker.w examples/checkout_worker.w examples/todos_pg_worker.w examples/secure_auth_live.w examples/counter_wasm.w; do
+for f in wlib/serv/core.wh wlib/serv/secure.wh tests/test_live.w tests/test_secure_live.w tests/test_pg.w examples/counter_live.w examples/checkout_live.w examples/live_tla.w examples/counter_worker.w examples/checkout_worker.w examples/todos_pg_worker.w examples/secure_auth_live.w examples/counter_wasm.w examples/counter_nif.w; do
   if out="$("$BIN" -I "$SERV_WLIB" lint "$CORE_WLIB" "$f" 2>&1)"; then
     ok "lint $f (0 warnings)"
   else
@@ -217,14 +217,47 @@ if "$BIN" -I "$SERV_WLIB" build-c --secure "$CORE_WLIB" "$CORE_RT" examples/coun
    && "$BIN" -I "$SERV_WLIB" build-c --secure "$CORE_WLIB" "$CORE_RT" examples/checkout_worker.w "$TMPD/checkout_worker" >/dev/null 2>&1; then
   ok "build-c --secure counter_worker & checkout_worker PortCap binaries"
   if ws_out="$(elixir tests/test_beam_ws.exs "$TMPD/counter_worker" "$TMPD/checkout_worker" 2>&1)"; then
-    assert_contains "BEAM/OTP Counter SSR + QueryMount + 2-Tab PubSub + Origin/Spoof Guard" "$ws_out" "Origin/Spoof Guard OK"
+    assert_contains "BEAM/OTP Counter SSR + ETag/304 + MuxPool + Topic-Scoped PubSub + Origin/Spoof Guard" "$ws_out" "MuxPool + Topic-Scoped PubSub"
     assert_contains "BEAM/OTP Checkout HMAC Session + SpoofGuard + DoubleClick + fxSchedule" "$ws_out" "HMAC Session + SpoofGuard + DoubleClick + BEAM fxSchedule Auto-Settle OK"
+    assert_contains "BEAM/OTP Phase 1 Guardrails (RateLimit + MaxSessions 503 + WS Ping/Idle Reaper)" "$ws_out" "RateLimit + MaxSessions 503 + WS Ping/Idle Reaper"
+    assert_contains "BEAM/OTP Phase 2 (Keep-Alive + Gzip + Resync + Idle Hibernation + Hybrid WASM Relay)" "$ws_out" "Phase 2 (Keep-Alive + Gzip + Resync + Idle Hibernation + Hybrid WASM Relay) OK"
     assert_contains "all live BEAM/OTP WebSocket security tests passed" "$ws_out" "[beam-ws] ALL LIVE SERVER TESTS PASSED"
   else
     fail "live BEAM/OTP WebSocket test" "$ws_out"
   fi
+  if bench_out="$(elixir tests/bench_scale.exs "$TMPD/counter_worker" 200 4 3 50 2>&1)"; then
+    assert_contains "Phase 1 Concurrency Benchmark (200 simultaneous WS clients / 4 OS workers, 0 leaks)" "$bench_out" "CONCURRENCY BENCHMARK PASSED (port)"
+  else
+    fail "Phase 1 concurrency benchmark" "$bench_out"
+  fi
 else
   fail "build-c --secure OTP Port worker binaries"
+fi
+
+echo "=== 5b. Phase 3: Zero-Pipe BEAM NIF, 2-Node Distributed :pg Cluster & Prometheus /metrics ==="
+ERL_INC="$(erl -noshell -eval 'io:format("~s/erts-~s/include", [code:root_dir(), erlang:system_info(version)]), halt().' 2>/dev/null || true)"
+if [ -n "$ERL_INC" ] && [ -f "$ERL_INC/erl_nif.h" ]; then
+  if "$BIN" -I "$SERV_WLIB" emit-c --secure "$CORE_WLIB" examples/counter_nif.w "$TMPD/counter_nif.c" >/dev/null 2>&1 \
+     && cc -std=c99 -O2 -fPIC -shared -pthread -Wall -Wextra -Werror \
+          -DWOMBAT_NO_MAIN -I"$CORE_RT" -I"$ERL_INC" \
+          "$TMPD/counter_nif.c" c_src/wombat_nif_live.c "$CORE_RT/wombat_rt.c" \
+          -lm -o "$TMPD/counter_nif.so" 2>&1; then
+    ok "compile Zero-Pipe Pinned-Thread BEAM NIF counter_nif.so (-Werror -fPIC -shared)"
+    if cl_out="$(elixir tests/test_cluster_pg.exs "$TMPD/counter_nif.so" "$TMPD/counter_worker" 2>&1)"; then
+      assert_contains "2-Node Distributed BEAM (:pg) + Zero-Pipe NIF + Cross-Node LiveView/Relay + Prometheus /metrics" "$cl_out" "Prometheus /metrics OK"
+    else
+      fail "2-node distributed BEAM cluster test" "$cl_out"
+    fi
+    if nif_bench="$(elixir tests/bench_scale.exs --nif "$TMPD/counter_nif.so" 200 4 3 50 2>&1)"; then
+      assert_contains "Phase 3 Zero-Pipe NIF Concurrency Benchmark (200 simultaneous WS clients / 4 NIF shards, 0 leaks)" "$nif_bench" "CONCURRENCY BENCHMARK PASSED (nif)"
+    else
+      fail "Phase 3 NIF concurrency benchmark" "$nif_bench"
+    fi
+  else
+    fail "compile counter_nif.so"
+  fi
+else
+  echo "  [SKIP] erl_nif.h not found (skipping Zero-Pipe NIF + cluster test)"
 fi
 
 echo "=== 6. Live PostgreSQL 18 (libpq) + Zero-Authority %^secure BEAM/OTP Integration ==="
@@ -255,7 +288,7 @@ if command -v initdb >/dev/null 2>&1 && command -v pg_ctl >/dev/null 2>&1; then
 
     if "$BIN" -I "$SERV_WLIB" build-c --secure "$CORE_WLIB" "$CORE_RT" examples/todos_pg_worker.w "$TMPD/todos_pg_worker" >/dev/null 2>&1; then
       if full_out="$(elixir tests/test_pg_live_ws.exs "$TMPD/todos_pg_worker" "$TMPD/wombat_pg" "$PG_DSN" 2>&1)"; then
-        assert_contains "Full-Stack %^secure Zero-Authority Wombat4 + BEAM/OTP + PostgreSQL 18 LISTEN/NOTIFY + psql live push" "$full_out" "[pg-live-ws] Full-Stack %^secure Zero-Authority Wombat4 + BEAM/OTP + PostgreSQL 18 LISTEN/NOTIFY OK"
+        assert_contains "Full-Stack %^secure Zero-Authority Wombat4 + BEAM/OTP + PostgreSQL 18 LISTEN/NOTIFY + Read/Write Split" "$full_out" "Read/Write Split OK"
       else
         fail "test_pg_live_ws.exs" "$full_out"
       fi
@@ -277,7 +310,7 @@ fi
 
 if [ -n "$EMCC_BIN" ] && [ -x "$EMCC_BIN" ] && command -v node >/dev/null 2>&1; then
   if "$BIN" -I "$SERV_WLIB" emit-c --secure "$CORE_WLIB" examples/counter_wasm.w "$TMPD/counter_wasm.c" >/dev/null 2>&1 \
-     && "$EMCC_BIN" -std=c99 -O2 -Wall -Wextra -Werror \
+     && "$EMCC_BIN" -std=c99 -Oz -Wall -Wextra -Werror \
           -DWOMBAT_NO_MAIN -DWOMBAT_EMBEDDED \
           -I"$CORE_RT" \
           "$TMPD/counter_wasm.c" c_src/wombat_wasm_live.c "$CORE_RT/wombat_rt.c" \
@@ -286,9 +319,9 @@ if [ -n "$EMCC_BIN" ] && [ -x "$EMCC_BIN" ] && command -v node >/dev/null 2>&1; 
           -sEXPORTED_RUNTIME_METHODS='["ccall","cwrap"]' \
           -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=2097152 \
           -o "$TMPD/counter_wasm.js" 2>&1; then
-    ok "emcc compiles %^secure counter_wasm.w + wombat_wasm_live.c + wombat_rt.c (-DWOMBAT_EMBEDDED -Werror)"
+    ok "emcc compiles %^secure counter_wasm.w + wombat_wasm_live.c + wombat_rt.c (-Oz -DWOMBAT_EMBEDDED -Werror)"
     if wasm_out="$(node tests/test_wasm_live.mjs "$TMPD/counter_wasm.js" 2>&1)"; then
-      assert_contains "Node.js executes Wombat4 WASM LiveView (mount, VPatch, lock, spoof guard)" "$wasm_out" "[wasm-live] Emscripten %^secure Wombat4 LiveView WASM Mount + VPatch + Lock + SpoofGuard OK"
+      assert_contains "Node.js executes Wombat4 WASM LiveView (mount, VPatch, lock, spoof guard, hybrid relay)" "$wasm_out" "HybridRelay OK"
     else
       fail "node tests/test_wasm_live.mjs" "$wasm_out"
     fi

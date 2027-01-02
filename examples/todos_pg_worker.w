@@ -57,7 +57,7 @@
     pgSql(pgCreateTableSql(TODOS_TABLE)),
     pgSql(TODOS_SELECT_SQL)
   ]);
-  liveMounted(st, [initTx])
+  liveMounted(st, [fxSubscribe("wombat_todos"), initTx])
 };
 
 `onInitTodos = onDbReply("init_todos", { TodoPgState`s * LiveEvent`ev =>> (TodoPgState * List(LiveEffect)) :

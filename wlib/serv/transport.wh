@@ -29,12 +29,16 @@
   terminalStates = [.closed];
   edges = [
     @<ProtoEdge : fromState = .init; opName = "mount"; toState = .active; >,
+    @<ProtoEdge : fromState = .init; opName = "close"; toState = .init; >,
+    @<ProtoEdge : fromState = .init; opName = "stats"; toState = .init; >,
     @<ProtoEdge : fromState = .init; opName = "ping"; toState = .init; >,
     @<ProtoEdge : fromState = .init; opName = "quit"; toState = .closed; >,
     @<ProtoEdge : fromState = .active; opName = "mount"; toState = .active; >,
     @<ProtoEdge : fromState = .active; opName = "event"; toState = .active; >,
     @<ProtoEdge : fromState = .active; opName = "info"; toState = .active; >,
     @<ProtoEdge : fromState = .active; opName = "render"; toState = .active; >,
+    @<ProtoEdge : fromState = .active; opName = "close"; toState = .active; >,
+    @<ProtoEdge : fromState = .active; opName = "stats"; toState = .active; >,
     @<ProtoEdge : fromState = .active; opName = "ping"; toState = .active; >,
     @<ProtoEdge : fromState = .active; opName = "quit"; toState = .closed; >
   ];
@@ -82,7 +86,61 @@
    { : Outcome.ok(s) })(unit)
 };
 
-# Pure single-frame handler: `(continue, nextSession, responseJson)`.
+# Pure parsed single-session frame handler (avoids double JSON parsing in mux mode!)
+`liveHandleParsedFrame = { LiveSession`sess * LiveApp`app * String`cmd * JsonVal`jv * String`trimmed ~>> (Bool * LiveSession * String) :
+  ({ : cmd = "quit"; (Bool.false, sess, "{\"type\":\"bye\"}") } ~
+   { : cmd = "ping"; (Bool.true, sess, "{\"type\":\"pong\"}") } ~
+   { : cmd = "render";
+     (Bool.true, sess, liveEncodeMountedFrameWithEffects(sess, []))
+   } ~
+   { : cmd = "mount";
+     `untrustedPs = extractStringParams(jGet(jv, "params"));
+     `trustedSess = extractStringParams(jGet(jv, "session"));
+     `merged = liveMergeMountParams(untrustedPs, trustedSess);
+     (`ns, `mountFxs) = liveMountFull(app, merged);
+     (Bool.true, ns, liveEncodeMountedFrameWithEffects(ns, mountFxs))
+   } ~
+   { : cmd = "event";
+     `evName = jAsStr(jGet(jv, "name"), "");
+     ({ : evName.length = 0;
+        (Bool.true, sess, "{\"type\":\"error\",\"msg\":\"missing event name\"}")
+      } ~
+      { : startsWith(evName, "__") = Bool.true;
+        (Bool.true, sess, "{\"type\":\"error\",\"msg\":\"reserved internal event name\"}")
+      } ~
+      { :
+        `ps = liveStripReservedParams(extractStringParams(jGet(jv, "params")));
+        `res = liveStep(sess, liveEvent(evName, ps));
+        (Bool.true, res.session, liveEncodePatchFrame(res))
+      })(unit)
+   } ~
+   { : cmd = "info";
+     `kind = jAsStr(jGet(jv, "kind"), "");
+     ({ : kind = "timer";
+        `ev = jAsStr(jGet(jv, "event"), "");
+        `ps = extractStringParams(jGet(jv, "params"));
+        `res = liveStep(sess, liveServerEvent("__timer:" + ev, ps));
+        (Bool.true, res.session, liveEncodePatchFrame(res))
+      } ~
+      { : kind = "db_reply";
+        `reqId = jAsStr(jGet(jv, "reqId"), "");
+        `ps = emptyMap.put("reqId", reqId).put("json", trimmed);
+        `res = liveStep(sess, liveServerEvent("__db_reply:" + reqId, ps));
+        (Bool.true, res.session, liveEncodePatchFrame(res))
+      } ~
+      { :
+        `topic = jAsStr(jGet(jv, "topic"), "");
+        `ev = jAsStr(jGet(jv, "event"), "");
+        `payload = jAsStr(jGet(jv, "payload"), "");
+        `ps = emptyMap.put("topic", topic).put("event", ev).put("payload", payload);
+        `res = liveStep(sess, liveServerEvent("__pubsub:" + topic + ":" + ev, ps));
+        (Bool.true, res.session, liveEncodePatchFrame(res))
+      })(unit)
+   } ~
+   { : (Bool.true, sess, "{\"type\":\"error\",\"msg\":\"unknown op\"}") })(unit)
+};
+
+# Pure single-session frame handler: `(continue, nextSession, responseJson)`.
 `liveHandlePortLine = { LiveSession`sess * LiveApp`app * String`rawLine ~>> (Bool * LiveSession * String) :
   `trimmed = strTrim(rawLine);
   ({ : trimmed.length = 0; (Bool.true, sess, "") } ~
@@ -95,77 +153,82 @@
         `op = jAsStr(jGet(jv, "op"), "");
         `typ = jAsStr(jGet(jv, "type"), "");
         `cmd = ({ : op.length > 0; op } ~ { : typ })(unit);
-        ({ : cmd = "quit"; (Bool.false, sess, "{\"type\":\"bye\"}") } ~
-         { : cmd = "ping"; (Bool.true, sess, "{\"type\":\"pong\"}") } ~
-         { : cmd = "render";
-           (Bool.true, sess, liveEncodeMountedFrameWithEffects(sess, []))
+        liveHandleParsedFrame(sess, app, cmd, jv, trimmed)
+      })(unit)
+   })(unit)
+};
+
+# Multiplexed multi-session frame handler over `Map(String, LiveSession)` keyed by `"sid"`.
+# Supports thousands of isolated LiveSessions inside a single OS worker process!
+# Backward-compatible: frames omitting `"sid"` use `"default"` (auto-mounted on first use).
+`liveHandleMuxPortLine = { Map(String, LiveSession)`sessions * LiveApp`app * String`rawLine ~>> (Bool * Map(String, LiveSession) * String) :
+  `trimmed = strTrim(rawLine);
+  ({ : trimmed.length = 0; (Bool.true, sessions, "") } ~
+   { :
+     (`ok, `jv) = jsonParse(trimmed);
+     ({ : ok = Bool.false;
+        (Bool.true, sessions, "{\"type\":\"error\",\"msg\":\"invalid json\"}")
+      } ~
+      { :
+        `op = jAsStr(jGet(jv, "op"), "");
+        `typ = jAsStr(jGet(jv, "type"), "");
+        `cmd = ({ : op.length > 0; op } ~ { : typ })(unit);
+        `sid = jAsStr(jGet(jv, "sid"), "default");
+        ({ : cmd = "quit";
+           (Bool.false, sessions, "{\"type\":\"bye\"}")
+         } ~
+         { : cmd = "ping";
+           (Bool.true, sessions, "{\"type\":\"pong\"}")
+         } ~
+         { : cmd = "stats";
+           `cnt = sessions.keys.length;
+           (Bool.true, sessions, "{\"type\":\"stats\",\"sessions\":" + toString(cnt) + "}")
+         } ~
+         { : cmd = "close";
+           `nextSessions = ({ : sessions.has(sid) = Bool.true; sessions.remove(sid) } ~ { : sessions })(unit);
+           (Bool.true, nextSessions, "{\"type\":\"closed\"}")
          } ~
          { : cmd = "mount";
            `untrustedPs = extractStringParams(jGet(jv, "params"));
            `trustedSess = extractStringParams(jGet(jv, "session"));
            `merged = liveMergeMountParams(untrustedPs, trustedSess);
            (`ns, `mountFxs) = liveMountFull(app, merged);
-           (Bool.true, ns, liveEncodeMountedFrameWithEffects(ns, mountFxs))
+           (Bool.true, sessions.put(sid, ns), liveEncodeMountedFrameWithEffects(ns, mountFxs))
          } ~
-         { : cmd = "event";
-           `evName = jAsStr(jGet(jv, "name"), "");
-           ({ : evName.length = 0;
-              (Bool.true, sess, "{\"type\":\"error\",\"msg\":\"missing event name\"}")
+         { :
+           ({ : sessions.has(sid) = Bool.true;
+              `curSess = sessions.get(sid);
+              (`keepGoing, `nextSess, `resp) = liveHandleParsedFrame(curSess, app, cmd, jv, trimmed);
+              (keepGoing, sessions.put(sid, nextSess), resp)
             } ~
-            { : startsWith(evName, "__") = Bool.true;
-              (Bool.true, sess, "{\"type\":\"error\",\"msg\":\"reserved internal event name\"}")
+            { : sid = "default";
+              `curSess = liveMount(app, emptyMap);
+              (`keepGoing, `nextSess, `resp) = liveHandleParsedFrame(curSess, app, cmd, jv, trimmed);
+              (keepGoing, sessions.put(sid, nextSess), resp)
             } ~
-            { :
-              `ps = liveStripReservedParams(extractStringParams(jGet(jv, "params")));
-              `res = liveStep(sess, liveEvent(evName, ps));
-              (Bool.true, res.session, liveEncodePatchFrame(res))
-            })(unit)
-         } ~
-         { : cmd = "info";
-           `kind = jAsStr(jGet(jv, "kind"), "");
-           ({ : kind = "timer";
-              `ev = jAsStr(jGet(jv, "event"), "");
-              `ps = extractStringParams(jGet(jv, "params"));
-              `res = liveStep(sess, liveServerEvent("__timer:" + ev, ps));
-              (Bool.true, res.session, liveEncodePatchFrame(res))
-            } ~
-            { : kind = "db_reply";
-              `reqId = jAsStr(jGet(jv, "reqId"), "");
-              `ps = emptyMap.put("reqId", reqId).put("json", trimmed);
-              `res = liveStep(sess, liveServerEvent("__db_reply:" + reqId, ps));
-              (Bool.true, res.session, liveEncodePatchFrame(res))
-            } ~
-            { :
-              `topic = jAsStr(jGet(jv, "topic"), "");
-              `ev = jAsStr(jGet(jv, "event"), "");
-              `payload = jAsStr(jGet(jv, "payload"), "");
-              `ps = emptyMap.put("topic", topic).put("event", ev).put("payload", payload);
-              `res = liveStep(sess, liveServerEvent("__pubsub:" + topic + ":" + ev, ps));
-              (Bool.true, res.session, liveEncodePatchFrame(res))
-            })(unit)
-         } ~
-         { : (Bool.true, sess, "{\"type\":\"error\",\"msg\":\"unknown op\"}") })(unit)
+            { : (Bool.true, sessions, "{\"type\":\"error\",\"msg\":\"unknown session\"}") })(unit)
+         })(unit)
       })(unit)
    })(unit)
 };
 
-# Fuel-bounded `%^secure` OTP Port server step (mechanically verified `~>>` descent!)
-`liveServePortFuel = { Nat`fuel * LiveSession`sess * LiveApp`app * PortCap`port ~>>[' needs(port) ] Outcome :
-  ({ : fuel = 0; Outcome.ok(sess) } ~
+# Fuel-bounded `%^secure` multiplexed OTP Port server step (mechanically verified `~>>` descent!)
+`liveServePortFuel = { Nat`fuel * Map(String, LiveSession)`sessions * LiveApp`app * PortCap`port ~>>[' needs(port) ] Outcome :
+  ({ : fuel = 0; Outcome.ok(sessions) } ~
    { :
      portReadUntrusted(port) | (
-       { : $ = Outcome.err `fe; Outcome.ok(sess) } ~
+       { : $ = Outcome.err `fe; Outcome.ok(sessions) } ~
        { : $ = Outcome.ok `rawLine;
          validatePortLine(rawLine) | (
            { : $ = Outcome.err _;
              portWriteLine(port, "{\"type\":\"error\",\"msg\":\"frame too large\"}");
-             liveServePortFuel(fuel - 1, sess, app, port)
+             liveServePortFuel(fuel - 1, sessions, app, port)
            } ~
            { : $ = Outcome.ok `cleanLine;
-             (`keepGoing, `nextSess, `resp) = liveHandlePortLine(sess, app, cleanLine);
+             (`keepGoing, `nextSessions, `resp) = liveHandleMuxPortLine(sessions, app, cleanLine);
              ({ : resp.length > 0; portWriteLine(port, resp) } ~ { : Outcome.ok(unit) })(unit);
-             ({ : keepGoing = Bool.false; Outcome.ok(nextSess) } ~
-              { : liveServePortFuel(fuel - 1, nextSess, app, port) })(unit)
+             ({ : keepGoing = Bool.false; Outcome.ok(nextSessions) } ~
+              { : liveServePortFuel(fuel - 1, nextSessions, app, port) })(unit)
            }
          )
        }
@@ -175,13 +238,12 @@
 
 # Deterministic `%^secure` bounded port runner (ideal for `simPortCap` unit tests!)
 `liveServePortBounded = { Nat`maxFrames * LiveApp`app * PortCap`port ~>>[' needs(port) ] Outcome :
-  `initSess = liveMount(app, emptyMap);
-  liveServePortFuel(maxFrames, initSess, app, port)
+  liveServePortFuel(maxFrames, emptyMap, app, port)
 };
 
-# Production `%^secure` OTP Port server loop (`needs(port)`, zero ambient `io.wh`!)
+# Production `%^secure` multiplexed OTP Port server loop (`needs(port)`, zero ambient `io.wh`!)
 `liveServePort = { LiveApp`app * PortCap`port ~>>[' needs(port) ] Unit :
-  `sessRef = local(LiveSession, liveMount(app, emptyMap));
+  `sessionsRef = local(Map(String, LiveSession), emptyMap);
   `running = local(Bool, Bool.true);
   `loop = { :
     ({ : running.get = Bool.false; unit } ~
@@ -195,8 +257,8 @@
                loop()
              } ~
              { : $ = Outcome.ok `cleanLine;
-               (`keepGoing, `nextSess, `resp) = liveHandlePortLine(sessRef.get, app, cleanLine);
-               sessRef := nextSess;
+               (`keepGoing, `nextSessions, `resp) = liveHandleMuxPortLine(sessionsRef.get, app, cleanLine);
+               sessionsRef := nextSessions;
                ({ : resp.length > 0; portWriteLine(port, resp) } ~ { : Outcome.ok(unit) })(unit);
                ({ : keepGoing = Bool.false; running := Bool.false; unit } ~ { : loop() })(unit)
              }
@@ -230,6 +292,23 @@
     };
     renderBody = { LiveSession`sess ~>> String :
       vdomRenderHtml(sess.tree)
+    };
+  >
+};
+
+# Helper producing a multiplexed C / BEAM NIF host bridge record for any pure `LiveApp`!
+# Used by `c_src/wombat_nif_live.c` (pinned thread-per-shard zero-pipe BEAM NIF).
+`MuxLiveHost = < :
+  `initSessions : Any;
+  `stepLine : Any;
+>;
+
+`makeMuxLiveHost = { LiveApp`app =>> MuxLiveHost :
+  @<MuxLiveHost :
+    initSessions = { Unit _ =>> Map(String, LiveSession) : emptyMap };
+    stepLine = { Map(String, LiveSession)`sessions * String`lineJson ~>> (Map(String, LiveSession) * String) :
+      (_, `nextSessions, `resp) = liveHandleMuxPortLine(sessions, app, lineJson);
+      (nextSessions, resp)
     };
   >
 };
